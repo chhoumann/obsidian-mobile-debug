@@ -17,6 +17,7 @@ gives the two properties that matter for free:
 The file's JSON body (pid / command / start time) is informational only - it
 identifies the owner in the contention error; the flock state is what locks.
 """
+
 from __future__ import annotations
 
 import contextlib
@@ -101,7 +102,9 @@ def inspector_lock(device_id: str, bundle: str):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise SystemExit(contention_message(device_id, bundle, _read_owner(fd))) from None
+            raise SystemExit(
+                contention_message(device_id, bundle, _read_owner(fd))
+            ) from None
         os.ftruncate(fd, 0)
         os.lseek(fd, 0, os.SEEK_SET)
         os.write(fd, (json.dumps(_owner_info(), indent=2) + "\n").encode("utf-8"))

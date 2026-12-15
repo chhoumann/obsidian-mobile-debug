@@ -5,6 +5,7 @@ Read-only demo: it only *reads* state from the Obsidian app. Results are
 JSON-serialized on the device side to avoid a null-handling quirk in
 InspectorSession._parse_runtime_evaluate.
 """
+
 import asyncio
 import json
 
@@ -22,11 +23,17 @@ EXPRESSIONS = [
     ("active file", "app.workspace.getActiveFile()?.path ?? null"),
     ("current theme", "app.vault.getConfig?.('theme') ?? null"),
     ("appearance (dark?)", "document.body.classList.contains('theme-dark')"),
-    ("5 most-recent md files",
-     "app.vault.getMarkdownFiles().sort((a,b)=>b.stat.mtime-a.stat.mtime).slice(0,5).map(f=>f.path)"),
-    ("total words in active note",
-     ("(async()=>{const f=app.workspace.getActiveFile(); if(!f) return null; "
-      "const t=await app.vault.cachedRead(f); return t.trim().split(/\\s+/).filter(Boolean).length;})()")),
+    (
+        "5 most-recent md files",
+        "app.vault.getMarkdownFiles().sort((a,b)=>b.stat.mtime-a.stat.mtime).slice(0,5).map(f=>f.path)",
+    ),
+    (
+        "total words in active note",
+        (
+            "(async()=>{const f=app.workspace.getActiveFile(); if(!f) return null; "
+            "const t=await app.vault.cachedRead(f); return t.trim().split(/\\s+/).filter(Boolean).length;})()"
+        ),
+    ),
 ]
 
 

@@ -15,6 +15,7 @@ Run with:
   uv run --locked python examples/podnotes_ios.py <cmd>
   # or: ~/.local/share/uv/tools/pymobiledevice3/bin/python podnotes_ios.py <cmd>
 """
+
 import argparse
 import asyncio
 import contextlib
@@ -43,8 +44,12 @@ TOKEN = "__pmd_r"
 async def open_session(inspector):
     pages = await inspector.get_open_application_pages(timeout=3)
     target = next(
-        (ap for ap in pages
-         if ap.application.bundle == BUNDLE or "obsidian" in (ap.application.name or "").lower()),
+        (
+            ap
+            for ap in pages
+            if ap.application.bundle == BUNDLE
+            or "obsidian" in (ap.application.name or "").lower()
+        ),
         None,
     )
     if target is None:
@@ -171,20 +176,31 @@ async def cmd_deploy(lockdown):
         async with inspector:
             _, session = await open_session(inspector)
             await ev(session, "app.plugins.loadManifests()")
-            print("   manifest now loaded:",
-                  await ev(session, f"app.plugins.manifests[{js(PLUGIN_ID)}]?.version ?? '(still not loaded)'"))
+            print(
+                "   manifest now loaded:",
+                await ev(
+                    session,
+                    f"app.plugins.manifests[{js(PLUGIN_ID)}]?.version ?? '(still not loaded)'",
+                ),
+            )
             res = await _enable(session)
             print("   enable result:", json.dumps(res, indent=2, ensure_ascii=False))
             if res and res.get("ok") and res.get("instantiated"):
-                print("\n✅ deployed & loaded. If it didn't crash on load, run `logs` and reproduce.")
+                print(
+                    "\n✅ deployed & loaded. If it didn't crash on load, run `logs` and reproduce."
+                )
             else:
-                print("\n⚠️  load reported a problem above — that may BE the crash. Also run `logs`.")
+                print(
+                    "\n⚠️  load reported a problem above — that may BE the crash. Also run `logs`."
+                )
     finally:
         await inspector.close()
 
 
 async def _enable(session):
-    return await ev(session, f"""(async()=>{{
+    return await ev(
+        session,
+        f"""(async()=>{{
         try {{
             if (app.plugins.plugins[{js(PLUGIN_ID)}]) await app.plugins.disablePlugin({js(PLUGIN_ID)});
             await (app.plugins.enablePluginAndSave
@@ -193,39 +209,54 @@ async def _enable(session):
             return {{ok:true, instantiated: !!app.plugins.plugins[{js(PLUGIN_ID)}],
                      version: app.plugins.plugins[{js(PLUGIN_ID)}]?.manifest?.version ?? null}};
         }} catch (e) {{ return {{ok:false, error:String((e&&e.stack)||e)}}; }}
-    }})()""")
+    }})()""",
+    )
 
 
 async def cmd_reload(session):
-    res = await ev(session, f"""(async()=>{{
+    res = await ev(
+        session,
+        f"""(async()=>{{
         try {{
             if (app.plugins.plugins[{js(PLUGIN_ID)}]) await app.plugins.disablePlugin({js(PLUGIN_ID)});
             await app.plugins.enablePlugin({js(PLUGIN_ID)});
             return {{ok:true, instantiated: !!app.plugins.plugins[{js(PLUGIN_ID)}]}};
         }} catch (e) {{ return {{ok:false, error:String((e&&e.stack)||e)}}; }}
-    }})()""")
+    }})()""",
+    )
     print(json.dumps(res, indent=2, ensure_ascii=False))
 
 
 async def cmd_repro(session, max_wait=240, count=1):
-    ep = await ev(session, "(()=>{const p=app.plugins.plugins.podnotes;"
-                           "const e=p?.api?.podcast||p?.settings?.currentEpisode;"
-                           "return e?{title:e.title,durationSec:e.duration,streamUrl:e.streamUrl}:null})()")
+    ep = await ev(
+        session,
+        "(()=>{const p=app.plugins.plugins.podnotes;"
+        "const e=p?.api?.podcast||p?.settings?.currentEpisode;"
+        "return e?{title:e.title,durationSec:e.duration,streamUrl:e.streamUrl}:null})()",
+    )
     if not ep:
-        print("No current episode set. Open PodNotes on the phone and start an episode first.")
+        print(
+            "No current episode set. Open PodNotes on the phone and start an episode first."
+        )
         return False
     hours = (ep.get("durationSec") or 0) / 3600
     print(f"Current episode: {ep['title']}  (~{hours:.1f}h)\n  {ep['streamUrl']}")
-    print(f"\nFiring podnotes:download-playing-episode x{count} (concurrent, fire-and-forget)...")
+    print(
+        f"\nFiring podnotes:download-playing-episode x{count} (concurrent, fire-and-forget)..."
+    )
     try:
         await asyncio.wait_for(
             session.runtime_evaluate(
                 f"(()=>{{for(let i=0;i<{count};i++){{app.commands.executeCommandById('podnotes:download-playing-episode');}}"
                 "return 'fired'})()",
-                return_by_value=True),
-            timeout=10)
+                return_by_value=True,
+            ),
+            timeout=10,
+        )
     except Exception as e:  # noqa: BLE001
-        print(f"  (fire call returned {type(e).__name__} — downloads likely already running)")
+        print(
+            f"  (fire call returned {type(e).__name__} — downloads likely already running)"
+        )
 
     print("Watching app liveness (OOM => becomes unreachable):")
     elapsed, interval = 0, 3
@@ -233,21 +264,30 @@ async def cmd_repro(session, max_wait=240, count=1):
         await asyncio.sleep(interval)
         elapsed += interval
         try:
-            await asyncio.wait_for(session.runtime_evaluate("1", return_by_value=True), timeout=6)
+            await asyncio.wait_for(
+                session.runtime_evaluate("1", return_by_value=True), timeout=6
+            )
             print(f"  +{elapsed:>3}s  alive")
         except Exception as e:  # noqa: BLE001
-            print(f"\n💥 Obsidian became UNREACHABLE after ~{elapsed}s ({type(e).__name__}) "
-                  f"— killed mid-download. Check crash logs for the JetsamEvent.")
+            print(
+                f"\n💥 Obsidian became UNREACHABLE after ~{elapsed}s ({type(e).__name__}) "
+                f"— killed mid-download. Check crash logs for the JetsamEvent."
+            )
             return True
-    print(f"\nStill alive after {max_wait}s — episode may have fit in memory; try a larger one.")
+    print(
+        f"\nStill alive after {max_wait}s — episode may have fit in memory; try a larger one."
+    )
     return False
 
 
 async def cmd_verify(session, max_wait=360):
-    print("Firing a SINGLE download; watching on-disk size grow (proves chunked append):")
+    print(
+        "Firing a SINGLE download; watching on-disk size grow (proves chunked append):"
+    )
     await session.runtime_evaluate(
         "(()=>{app.commands.executeCommandById('podnotes:download-playing-episode');return 'fired'})()",
-        return_by_value=True)
+        return_by_value=True,
+    )
     probe = """(async()=>{const a=app.vault.adapter;let file=null,size=null;
       try{ if(await a.exists('PodNotes')){ const top=await a.list('PodNotes');
         for(const f of top.folders){ const sub=await a.list(f);
@@ -262,10 +302,12 @@ async def cmd_verify(session, max_wait=360):
         try:
             info = await ev(session, probe)
         except Exception as e:  # noqa: BLE001
-            print(f"  +{elapsed:>3}s  <app unreachable: {type(e).__name__}> — would mean a crash!")
+            print(
+                f"  +{elapsed:>3}s  <app unreachable: {type(e).__name__}> — would mean a crash!"
+            )
             return False
         size = info.get("size") or 0
-        mb = f"{size/1048576:6.1f}MB"
+        mb = f"{size / 1048576:6.1f}MB"
         print(f"  +{elapsed:>3}s  disk={mb}  notice={info.get('notice')!r}")
         if size and size == last:
             stable += 1
@@ -282,7 +324,9 @@ async def cmd_verify(session, max_wait=360):
 
 async def cmd_logs(session, seconds):
     # surface uncaught errors + promise rejections into the console stream
-    await ev(session, """((w)=>{
+    await ev(
+        session,
+        """((w)=>{
         if (w.__pmd_hooked) return 'already';
         w.__pmd_hooked = true;
         w.addEventListener('error', e => console.error('[window.onerror]', e.message,
@@ -290,7 +334,8 @@ async def cmd_logs(session, seconds):
         w.addEventListener('unhandledrejection', e => console.error('[unhandledrejection]',
             (e.reason && (e.reason.stack || e.reason)) || e.reason));
         return 'hooked';
-    })(window)""")
+    })(window)""",
+    )
     await session.console_enable()
     logging.getLogger("webinspector.console").setLevel(logging.DEBUG)
     print(f"-- streaming console + errors for {seconds}s (reproduce the crash now) --")
@@ -298,7 +343,9 @@ async def cmd_logs(session, seconds):
 
 
 async def main():
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
+    )
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("diagnose")
@@ -333,7 +380,11 @@ async def main():
             elif args.cmd == "verify":
                 await cmd_verify(session)
             elif args.cmd == "eval":
-                print(json.dumps(await ev(session, args.expr), indent=2, ensure_ascii=False))
+                print(
+                    json.dumps(
+                        await ev(session, args.expr), indent=2, ensure_ascii=False
+                    )
+                )
             elif args.cmd == "logs":
                 await cmd_logs(session, args.seconds)
     finally:

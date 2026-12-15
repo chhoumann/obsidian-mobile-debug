@@ -25,6 +25,7 @@ RemoteObject rendering rules (stable by design, tests pin them):
   ``description``;
 - a function renders as ``{"type": "function", "description": ...}``.
 """
+
 from __future__ import annotations
 
 import json
@@ -67,7 +68,10 @@ def render_remote_object(obj: Any) -> Any:
     if "value" in obj:
         return obj["value"]
     if subtype == "error":
-        rendered: dict[str, Any] = {"type": "error", "description": obj.get("description")}
+        rendered: dict[str, Any] = {
+            "type": "error",
+            "description": obj.get("description"),
+        }
         if "preview" in obj:
             rendered["preview"] = _render_preview(obj["preview"])
         return rendered

@@ -7,6 +7,7 @@ crash. Prints one JSON line.
   uv run --locked python examples/android_timed_download.py \
      --url <mp3> --title T --podcast P [--expected-bytes N]
 """
+
 import argparse
 import asyncio
 import json
@@ -39,9 +40,21 @@ async def main():
         nonlocal _id
         _id += 1
         mid = _id
-        await ws.send(json.dumps({"id": mid, "method": "Runtime.evaluate", "params": {
-            "expression": expr, "returnByValue": True, "awaitPromise": await_promise,
-            "allowUnsafeEvalBlockedByCSP": True, "userGesture": True}}))
+        await ws.send(
+            json.dumps(
+                {
+                    "id": mid,
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": expr,
+                        "returnByValue": True,
+                        "awaitPromise": await_promise,
+                        "allowUnsafeEvalBlockedByCSP": True,
+                        "userGesture": True,
+                    },
+                }
+            )
+        )
         while True:
             r = json.loads(await asyncio.wait_for(ws.recv(), timeout))
             if r.get("id") == mid:
@@ -62,29 +75,47 @@ async def main():
     print("setup:", await ev(setup))
 
     # 2) fire + poll
-    await ev("(()=>{app.commands.executeCommandById('podnotes:download-playing-episode');return 'fired'})()", await_promise=False)
+    await ev(
+        "(()=>{app.commands.executeCommandById('podnotes:download-playing-episode');return 'fired'})()",
+        await_promise=False,
+    )
     t0 = time.monotonic()
     peak = 0
-    poll = ("(async()=>{const m=performance.memory||{};let sz=0;try{const a=app.vault.adapter;const top=await a.list('PodNotes');"
-            "for(const d of top.folders){const sub=await a.list(d);for(const f of sub.files){const s=await a.stat(f);if(s.size>sz)sz=s.size;}}}catch(e){}"
-            "const n=[...document.querySelectorAll('.notice')].map(x=>x.innerText).filter(x=>/Download|MB|%|Success|fail/i.test(x));"
-            "return JSON.stringify({used:Math.round((m.usedJSHeapSize||0)/1048576),sz,notice:(n[n.length-1]||'').replace(/\\s+/g,' ')})})()")
+    poll = (
+        "(async()=>{const m=performance.memory||{};let sz=0;try{const a=app.vault.adapter;const top=await a.list('PodNotes');"
+        "for(const d of top.folders){const sub=await a.list(d);for(const f of sub.files){const s=await a.stat(f);if(s.size>sz)sz=s.size;}}}catch(e){}"
+        "const n=[...document.querySelectorAll('.notice')].map(x=>x.innerText).filter(x=>/Download|MB|%|Success|fail/i.test(x));"
+        "return JSON.stringify({used:Math.round((m.usedJSHeapSize||0)/1048576),sz,notice:(n[n.length-1]||'').replace(/\\s+/g,' ')})})()"
+    )
     result = {"crashed": False}
     while time.monotonic() - t0 < args.max:
         await asyncio.sleep(2)
         try:
             info = json.loads(await asyncio.wait_for(ev(poll), timeout=12))
         except Exception as e:  # noqa: BLE001
-            result = {"crashed": True, "detail": type(e).__name__, "seconds": round(time.monotonic() - t0, 1)}
+            result = {
+                "crashed": True,
+                "detail": type(e).__name__,
+                "seconds": round(time.monotonic() - t0, 1),
+            }
             break
         peak = max(peak, info["used"])
         note = info.get("notice", "")
         if "Success" in note:
-            result = {"crashed": False, "seconds": round(time.monotonic() - t0, 1),
-                      "finalBytes": info["sz"], "peakHeapMB": peak}
+            result = {
+                "crashed": False,
+                "seconds": round(time.monotonic() - t0, 1),
+                "finalBytes": info["sz"],
+                "peakHeapMB": peak,
+            }
             break
         if "fail" in note.lower():
-            result = {"crashed": False, "failed": True, "notice": note, "seconds": round(time.monotonic() - t0, 1)}
+            result = {
+                "crashed": False,
+                "failed": True,
+                "notice": note,
+                "seconds": round(time.monotonic() - t0, 1),
+            }
             break
     if args.expected_bytes:
         result["expectedBytes"] = args.expected_bytes

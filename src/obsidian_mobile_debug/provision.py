@@ -16,6 +16,7 @@ re-run only fills in missing files and never overwrites an existing ``data.json`
 unconditionally when a plugin is provisioned, so the enable list survives a
 partial prior run - matching the desktop runner exactly.
 """
+
 from __future__ import annotations
 
 import json
@@ -43,8 +44,13 @@ def sanitize_vault_segment(value: str) -> str:
 
 
 def validate_segment(value: str, label: str) -> None:
-    if (not isinstance(value, str) or not value.strip() or value != value.strip()
-            or value in {".", ".."} or any(c in value for c in "/\\\0\r\n")):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or value != value.strip()
+        or value in {".", ".."}
+        or any(c in value for c in "/\\\0\r\n")
+    ):
         raise SystemExit(f"{label} must be a single path segment: {value!r}")
 
 
@@ -71,6 +77,7 @@ def resolve_vault_name(explicit: str | None, plugin_id: str | None) -> tuple[str
             return f"{segment}-{DEFAULT_VAULT}", "derived"
     return DEFAULT_VAULT, "default"
 
+
 # On-device roots. iOS vaults live in the app's house_arrest documents
 # container; Android's emulator layout puts a scratch vault under Documents.
 IOS_DOCUMENTS_ROOT = "/Documents"
@@ -88,6 +95,7 @@ class VaultFile:
     always writes (community-plugins.json), ``False`` writes only when the file
     is absent (everything else, so a re-run never clobbers seeded data).
     """
+
     relpath: str
     content: bytes
     overwrite: bool
@@ -108,7 +116,9 @@ def looks_like_test_vault(name: str | None, expected: str | None = None) -> bool
     return bool(set(re.split(r"[\W_]+", words.lower())).intersection(SAFE_VAULT_TOKENS))
 
 
-def guard_provision_vault(vault_name: str, *, confirm_real: bool, test_vault: str | None) -> None:
+def guard_provision_vault(
+    vault_name: str, *, confirm_real: bool, test_vault: str | None
+) -> None:
     """Refuse to provision into a non-test-named vault without --confirm-real-vault."""
     validate_segment(vault_name, "Vault name")
     if confirm_real or looks_like_test_vault(vault_name, test_vault):
@@ -181,11 +191,19 @@ def vault_skeleton(plugin_id: str | None, data_seed: bytes | None) -> list[Vault
             _json_bytes([plugin_id] if plugin_id else []),
             overwrite=True,
         ),
-        VaultFile(f"{CONFIG_DIR}/workspace.json", _json_bytes(workspace_skeleton(plugin_id)), overwrite=False),
+        VaultFile(
+            f"{CONFIG_DIR}/workspace.json",
+            _json_bytes(workspace_skeleton(plugin_id)),
+            overwrite=False,
+        ),
     ]
     if plugin_id and data_seed is not None:
         files.append(
-            VaultFile(f"{CONFIG_DIR}/plugins/{plugin_id}/data.json", data_seed, overwrite=False)
+            VaultFile(
+                f"{CONFIG_DIR}/plugins/{plugin_id}/data.json",
+                data_seed,
+                overwrite=False,
+            )
         )
     return files
 
@@ -199,12 +217,14 @@ def vault_skeleton(plugin_id: str | None, data_seed: bytes | None) -> list[Vault
 SELECTED_VAULT_KEY = "mobile-selected-vault"
 EXTERNAL_VAULTS_KEY = "mobile-external-vaults"
 
-CURRENT_SELECTED_VAULT_JS = f'localStorage.getItem({json.dumps(SELECTED_VAULT_KEY)})'
+CURRENT_SELECTED_VAULT_JS = f"localStorage.getItem({json.dumps(SELECTED_VAULT_KEY)})"
 
 RELOAD_JS = "setTimeout(() => location.reload(), 300); null"
 
 # Return to the no-vault state (onboarding / vault chooser), as app.openVaultChooser does.
-CLOSE_VAULT_JS = f"localStorage.removeItem({json.dumps(SELECTED_VAULT_KEY)}); {RELOAD_JS}"
+CLOSE_VAULT_JS = (
+    f"localStorage.removeItem({json.dumps(SELECTED_VAULT_KEY)}); {RELOAD_JS}"
+)
 
 # Per-vault community-plugins trust flag ("Restricted Mode" off), keyed by the
 # vault's recorded path. Obsidian mobile shows a manual Trust prompt on first
@@ -291,7 +311,9 @@ def classify_storage(selected_path: str | None) -> str:
     """
     if not selected_path:
         return "unknown"
-    if APP_CONTAINER_MARKER in selected_path or _relative_documents_parent(selected_path):
+    if APP_CONTAINER_MARKER in selected_path or _relative_documents_parent(
+        selected_path
+    ):
         return "app-container"
     if any(marker in selected_path for marker in ICLOUD_MARKERS):
         return "icloud"
@@ -312,7 +334,9 @@ def _relative_documents_parent(selected_path: str) -> str | None:
     return None
 
 
-def vault_identity(vault_name: str | None, selected_path: str | None) -> dict[str, object]:
+def vault_identity(
+    vault_name: str | None, selected_path: str | None
+) -> dict[str, object]:
     """The full identity of the runtime vault: name + backing storage."""
     return {
         "vaultName": vault_name,
@@ -387,7 +411,9 @@ def derive_sibling_vault_path(current_selected: str | None, vault_name: str) -> 
     if relative_parent is not None:
         return f"{relative_parent}/{vault_name}"
     parent = current_selected.rsplit("/", 1)[0]
-    if APP_CONTAINER_MARKER not in current_selected or not parent.endswith("/Documents"):
+    if APP_CONTAINER_MARKER not in current_selected or not parent.endswith(
+        "/Documents"
+    ):
         raise SystemExit(
             f"Cannot open the scratch vault automatically: the vault currently open in Obsidian "
             f"is {classify_storage(current_selected)}-backed ({current_selected!r}), not in the "
@@ -404,17 +430,24 @@ def open_hint(open_flag: bool, plugin_id: str | None, platform: str) -> str:
     plugin_step = (
         f" Then enable the plugin with `omd {platform} reload --plugin {plugin_id}` "
         "(it disables Restricted Mode and instantiates the plugin)."
-        if plugin_id else ""
+        if plugin_id
+        else ""
     )
     if open_flag:
-        return "Obsidian is reloading into the scratch vault now (a few seconds)." + plugin_step
+        return (
+            "Obsidian is reloading into the scratch vault now (a few seconds)."
+            + plugin_step
+        )
     return (
         "Rerun with --open to switch Obsidian into this vault automatically, or open it by hand "
-        "in the app (vault switcher -> Manage vaults / Open folder as vault)." + plugin_step
+        "in the app (vault switcher -> Manage vaults / Open folder as vault)."
+        + plugin_step
     )
 
 
-def plan_writes(skeleton: list[VaultFile], existing_relpaths: set[str]) -> list[VaultFile]:
+def plan_writes(
+    skeleton: list[VaultFile], existing_relpaths: set[str]
+) -> list[VaultFile]:
     """Filter the skeleton down to the files a (possibly re-run) provision should write.
 
     An ``overwrite`` file is always written; every other file is written only when

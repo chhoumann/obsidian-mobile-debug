@@ -4,6 +4,7 @@ A "probe" is just a JavaScript file evaluated against the Obsidian page. The
 loader accepts either a filesystem path or the bare name of a probe bundled with
 this package (``core_smoke`` -> ``probes/core_smoke.js``).
 """
+
 from __future__ import annotations
 
 from pathlib import Path

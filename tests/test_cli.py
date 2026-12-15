@@ -1,4 +1,5 @@
 """Argument parsing - the parser must build and route without any device."""
+
 import pytest
 
 from obsidian_mobile_debug.cli import DEFAULT_BUNDLE, DEFAULT_CDP_PORT, build_parser
@@ -30,8 +31,17 @@ def test_ios_deploy_requires_plugin():
 
 
 def test_ios_deploy_flags():
-    args = parse("ios", "deploy", "--plugin", "dataview", "--repo", "/tmp/dv",
-                 "--vault", "scratch", "--confirm-real-vault")
+    args = parse(
+        "ios",
+        "deploy",
+        "--plugin",
+        "dataview",
+        "--repo",
+        "/tmp/dv",
+        "--vault",
+        "scratch",
+        "--confirm-real-vault",
+    )
     assert args.plugin == "dataview"
     assert args.repo == "/tmp/dv"
     assert args.vault == "scratch"
@@ -67,8 +77,17 @@ def test_android_setup_defaults():
 
 def test_android_setup_accepts_software_emulator_options():
     args = parse(
-        "android", "setup", "--acceleration", "off", "--avd", "vps-debug",
-        "--abi", "arm64-v8a", "--console-port", "5556", "--reset",
+        "android",
+        "setup",
+        "--acceleration",
+        "off",
+        "--avd",
+        "vps-debug",
+        "--abi",
+        "arm64-v8a",
+        "--console-port",
+        "5556",
+        "--reset",
     )
     assert args.acceleration == "off"
     assert args.avd == "vps-debug"
@@ -108,8 +127,16 @@ def test_ios_provision_defaults():
 
 
 def test_ios_provision_with_plugin_and_data():
-    args = parse("ios", "provision", "--plugin", "metaedit", "--repo", "/tmp/me",
-                 "--data", "/tmp/seed.json")
+    args = parse(
+        "ios",
+        "provision",
+        "--plugin",
+        "metaedit",
+        "--repo",
+        "/tmp/me",
+        "--data",
+        "/tmp/seed.json",
+    )
     assert args.plugin == "metaedit"
     assert args.repo == "/tmp/me"
     assert args.data == "/tmp/seed.json"

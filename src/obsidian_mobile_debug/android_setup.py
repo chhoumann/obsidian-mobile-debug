@@ -4,6 +4,7 @@ The Android CLI transport intentionally knows nothing about emulator lifecycle.
 This module owns that boundary: official SDK installation, isolated AVD state,
 software-emulator bootstrap, APK verification, and boot-health assertions.
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -34,8 +35,12 @@ COMMANDLINE_TOOLS_SHA1 = {
     "mac_x86_64": "112cf9618794a997ff273537d55bee02c22abffe",
     "mac_arm64": "ad03dc49bfacfd52c110b14104ea548b8a07e830",
 }
-OBSIDIAN_RELEASES_API = "https://api.github.com/repos/obsidianmd/obsidian-releases/releases?per_page=20"
-OBSIDIAN_SIGNER_SHA256 = "bd3bd52f4427b5ab7f8059d071a35e3de943c646546d32313da5f1cac254b7e4"
+OBSIDIAN_RELEASES_API = (
+    "https://api.github.com/repos/obsidianmd/obsidian-releases/releases?per_page=20"
+)
+OBSIDIAN_SIGNER_SHA256 = (
+    "bd3bd52f4427b5ab7f8059d071a35e3de943c646546d32313da5f1cac254b7e4"
+)
 WATCHDOG_MARKERS = (
     "WATCHDOG KILLING SYSTEM PROCESS",
     "*** GOODBYE!",
@@ -56,7 +61,9 @@ SOFTWARE_WEBVIEW_FLAGS = (
 # gate therefore remains authoritative; no-KVM Linux hosts should use ReDroid.
 SOFTWARE_CPU = "max"
 WEBVIEW_COMMAND_LINE = "/data/local/tmp/webview-command-line"
-REDROID_IMAGE_DIGEST = "sha256:0a611199ba2e0b5d60af39b3327a517f6407231f4352114ed3bd3cbfe2be69aa"
+REDROID_IMAGE_DIGEST = (
+    "sha256:0a611199ba2e0b5d60af39b3327a517f6407231f4352114ed3bd3cbfe2be69aa"
+)
 REDROID_IMAGE = f"redroid/redroid@{REDROID_IMAGE_DIGEST}"
 REDROID_BINDER_DEVICE = Path("/dev/binderfs/binder")
 ALLOWED_DOWNLOAD_HOSTS = {
@@ -123,12 +130,14 @@ class SetupConfig:
     @property
     def env(self) -> dict[str, str]:
         env = os.environ.copy()
-        env.update({
-            "ANDROID_SDK_ROOT": str(self.sdk_root),
-            "ANDROID_HOME": str(self.sdk_root),
-            "ANDROID_USER_HOME": str(self.android_home),
-            "ANDROID_AVD_HOME": str(self.android_home / "avd"),
-        })
+        env.update(
+            {
+                "ANDROID_SDK_ROOT": str(self.sdk_root),
+                "ANDROID_HOME": str(self.sdk_root),
+                "ANDROID_USER_HOME": str(self.android_home),
+                "ANDROID_AVD_HOME": str(self.android_home / "avd"),
+            }
+        )
         return env
 
 
@@ -163,17 +172,28 @@ def config_from_args(args: Any) -> SetupConfig:
         raise SetupError("--adb-timeout and --boot-timeout must be positive")
     signer_sha256 = args.signer_sha256.lower().replace(":", "")
     if not re.fullmatch(r"[0-9a-f]{64}", signer_sha256):
-        raise SetupError("--signer-sha256 must contain exactly 64 hexadecimal characters")
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", args.bundle):
+        raise SetupError(
+            "--signer-sha256 must contain exactly 64 hexadecimal characters"
+        )
+    if not re.fullmatch(
+        r"[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+", args.bundle
+    ):
         raise SetupError(f"Invalid Android application id: {args.bundle!r}")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,42}", args.avd):
         raise SetupError("--avd must be 1-43 safe container/AVD name characters")
     acknowledge_container = getattr(args, "acknowledge_privileged_container", False)
     if backend == "container":
-        if platform.system() != "Linux" or platform.machine().lower() not in {"x86_64", "amd64"}:
-            raise SetupError("The pinned ReDroid backend currently supports Linux x86_64 only")
+        if platform.system() != "Linux" or platform.machine().lower() not in {
+            "x86_64",
+            "amd64",
+        }:
+            raise SetupError(
+                "The pinned ReDroid backend currently supports Linux x86_64 only"
+            )
         if args.api != 34:
-            raise SetupError("The pinned ReDroid backend provides Android API 34; use --api 34")
+            raise SetupError(
+                "The pinned ReDroid backend provides Android API 34; use --api 34"
+            )
         if not acknowledge_container:
             raise SetupError(
                 "The container backend runs a digest-pinned ReDroid image with --privileged and "
@@ -181,7 +201,9 @@ def config_from_args(args: Any) -> SetupConfig:
                 "isolated test host. ADB remains bound to 127.0.0.1."
             )
 
-    state_dir = Path(args.state_dir).expanduser() if args.state_dir else _default_state_dir()
+    state_dir = (
+        Path(args.state_dir).expanduser() if args.state_dir else _default_state_dir()
+    )
     sdk_root = Path(args.sdk_root).expanduser() if args.sdk_root else default_sdk_root()
     android_home = (
         Path(args.android_home).expanduser()
@@ -190,7 +212,11 @@ def config_from_args(args: Any) -> SetupConfig:
     )
     abi = args.abi
     if abi == "auto":
-        abi = "arm64-v8a" if platform.machine().lower() in {"arm64", "aarch64"} else "x86_64"
+        abi = (
+            "arm64-v8a"
+            if platform.machine().lower() in {"arm64", "aarch64"}
+            else "x86_64"
+        )
     return SetupConfig(
         backend=backend,
         api=args.api,
@@ -216,8 +242,12 @@ def config_from_args(args: Any) -> SetupConfig:
 
 
 def run(
-    command: Sequence[str | Path], *, env: Mapping[str, str] | None = None,
-    check: bool = True, timeout: float | None = None, input_text: str | None = None,
+    command: Sequence[str | Path],
+    *,
+    env: Mapping[str, str] | None = None,
+    check: bool = True,
+    timeout: float | None = None,
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     rendered = [str(part) for part in command]
     try:
@@ -238,7 +268,9 @@ def run(
         raise SetupError(f"Timed out after {timeout}s: {' '.join(rendered)}") from exc
     except subprocess.CalledProcessError as exc:
         output = (exc.stdout or "").strip()
-        raise SetupError(f"Command failed ({exc.returncode}): {' '.join(rendered)}\n{output}") from exc
+        raise SetupError(
+            f"Command failed ({exc.returncode}): {' '.join(rendered)}\n{output}"
+        ) from exc
 
 
 def _hash_file(path: Path, algorithm: str) -> str:
@@ -258,13 +290,18 @@ def _validate_download_url(url: str) -> None:
 def _download(url: str, destination: Path) -> None:
     _validate_download_url(url)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(url, headers={"User-Agent": "obsidian-mobile-debug"})
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "obsidian-mobile-debug"}
+    )
     temporary = destination.with_suffix(destination.suffix + ".part")
     try:
         # URL and redirect destination are constrained to the HTTPS allowlist.
-        with urllib.request.urlopen(  # nosec B310
-            request, timeout=60
-        ) as response, temporary.open("wb") as output:
+        with (
+            urllib.request.urlopen(  # nosec B310
+                request, timeout=60
+            ) as response,
+            temporary.open("wb") as output,
+        ):
             _validate_download_url(response.geturl())
             shutil.copyfileobj(response, output)
         temporary.replace(destination)
@@ -278,9 +315,15 @@ def _commandline_tools_spec() -> tuple[str, str]:
     if system == "Linux":
         archive = "linux"
     elif system == "Darwin":
-        archive = "mac_arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "mac_x86_64"
+        archive = (
+            "mac_arm64"
+            if platform.machine().lower() in {"arm64", "aarch64"}
+            else "mac_x86_64"
+        )
     else:
-        raise SetupError(f"Automatic Android SDK installation is not supported on {system}")
+        raise SetupError(
+            f"Automatic Android SDK installation is not supported on {system}"
+        )
     return (
         (
             f"https://dl.google.com/android/repository/commandlinetools-{archive}-"
@@ -305,7 +348,9 @@ def ensure_commandline_tools(config: SetupConfig) -> Path:
     target = config.sdk_root / "cmdline-tools" / "latest"
     sdkmanager = target / "bin" / "sdkmanager"
     # Upgrade older tools in place, but never downgrade a newer shared SDK.
-    if sdkmanager.is_file() and _commandline_tools_version(target) >= _version(COMMANDLINE_TOOLS_VERSION):
+    if sdkmanager.is_file() and _commandline_tools_version(target) >= _version(
+        COMMANDLINE_TOOLS_VERSION
+    ):
         return sdkmanager
     if not shutil.which("java"):
         raise SetupError(
@@ -341,7 +386,9 @@ def ensure_commandline_tools(config: SetupConfig) -> Path:
                 (temporary / member.filename).chmod(mode)
     extracted = temporary / "cmdline-tools"
     if not (extracted / "bin" / "sdkmanager").is_file():
-        raise SetupError("Downloaded Android command-line tools archive has an unexpected layout")
+        raise SetupError(
+            "Downloaded Android command-line tools archive has an unexpected layout"
+        )
     shutil.rmtree(target, ignore_errors=True)
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(extracted), str(target))
@@ -366,7 +413,9 @@ def ensure_sdk(config: SetupConfig) -> dict[str, Path]:
         input_text="y\n" * 200,
     )
     if licenses.returncode not in {0, 141}:
-        raise SetupError(f"Android SDK license acceptance failed:\n{licenses.stdout.strip()}")
+        raise SetupError(
+            f"Android SDK license acceptance failed:\n{licenses.stdout.strip()}"
+        )
     # Installing a listed package already updates it; this also covers
     # cmdline-tools itself and packages an earlier run installed.
     run(
@@ -383,7 +432,10 @@ def ensure_sdk(config: SetupConfig) -> dict[str, Path]:
         "sdkmanager": sdkmanager,
         "avdmanager": sdkmanager.with_name("avdmanager"),
         "adb": config.sdk_root / "platform-tools" / "adb",
-        "apksigner": config.sdk_root / "build-tools" / f"{config.api}.0.0" / "apksigner",
+        "apksigner": config.sdk_root
+        / "build-tools"
+        / f"{config.api}.0.0"
+        / "apksigner",
     }
     if config.backend == "emulator":
         tools["emulator"] = config.sdk_root / "emulator" / "emulator"
@@ -400,11 +452,23 @@ def ensure_avd(config: SetupConfig, avdmanager: Path, emulator: Path) -> None:
     if config.avd in {name.strip() for name in avds} and not config.reset:
         return
     if config.avd in {name.strip() for name in avds}:
-        run([avdmanager, "delete", "avd", "--name", config.avd], env=config.env, timeout=60)
+        run(
+            [avdmanager, "delete", "avd", "--name", config.avd],
+            env=config.env,
+            timeout=60,
+        )
     run(
         [
-            avdmanager, "create", "avd", "--force", "--name", config.avd,
-            "--package", config.image, "--device", config.device,
+            avdmanager,
+            "create",
+            "avd",
+            "--force",
+            "--name",
+            config.avd,
+            "--package",
+            config.image,
+            "--device",
+            config.device,
         ],
         env=config.env,
         timeout=120,
@@ -435,7 +499,9 @@ def _remove_container_data(config: SetupConfig) -> None:
     root = (config.state_dir / "redroid").resolve()
     target = config.container_data.resolve()
     if not target.is_relative_to(root) or target == root:
-        raise SetupError(f"Refusing to remove container data outside OMD state: {target}")
+        raise SetupError(
+            f"Refusing to remove container data outside OMD state: {target}"
+        )
     try:
         shutil.rmtree(target, ignore_errors=False)
     except FileNotFoundError:
@@ -455,10 +521,21 @@ def ensure_redroid(config: SetupConfig) -> tuple[list[str], bool, dict[str, Any]
         )
     docker = docker_prefix()
     run([*docker, "pull", REDROID_IMAGE], timeout=1800)
-    image = run(
-        [*docker, "image", "inspect", REDROID_IMAGE, "--format", "{{.Id}} {{.Architecture}}"],
-        timeout=60,
-    ).stdout.strip().split()
+    image = (
+        run(
+            [
+                *docker,
+                "image",
+                "inspect",
+                REDROID_IMAGE,
+                "--format",
+                "{{.Id}} {{.Architecture}}",
+            ],
+            timeout=60,
+        )
+        .stdout.strip()
+        .split()
+    )
     if image != [REDROID_IMAGE_DIGEST, "amd64"]:
         raise SetupError(
             f"Pinned ReDroid image identity mismatch: expected {[REDROID_IMAGE_DIGEST, 'amd64']}, "
@@ -473,7 +550,13 @@ def ensure_redroid(config: SetupConfig) -> tuple[list[str], bool, dict[str, Any]
     instance_root.chmod(0o700)
 
     inspect = run(
-        [*docker, "inspect", config.container_name, "--format", "{{.State.Running}} {{.Config.Image}}"],
+        [
+            *docker,
+            "inspect",
+            config.container_name,
+            "--format",
+            "{{.State.Running}} {{.Config.Image}}",
+        ],
         check=False,
         timeout=30,
     )
@@ -497,10 +580,17 @@ def ensure_redroid(config: SetupConfig) -> tuple[list[str], bool, dict[str, Any]
         config.container_data.chmod(0o700)
         run(
             [
-                *docker, "run", "-d", "--rm", "--privileged",
-                "--name", config.container_name,
-                "--mount", f"type=bind,src={config.container_data},dst=/data",
-                "--publish", f"127.0.0.1:{config.adb_port}:5555",
+                *docker,
+                "run",
+                "-d",
+                "--rm",
+                "--privileged",
+                "--name",
+                config.container_name,
+                "--mount",
+                f"type=bind,src={config.container_data},dst=/data",
+                "--publish",
+                f"127.0.0.1:{config.adb_port}:5555",
                 REDROID_IMAGE,
                 "androidboot.redroid_gpu_mode=guest",
                 "androidboot.use_memfd=true",
@@ -511,12 +601,22 @@ def ensure_redroid(config: SetupConfig) -> tuple[list[str], bool, dict[str, Any]
 
     identity_template = (
         "{{.State.Running}}\n{{.Config.Image}}\n{{.HostConfig.Privileged}}\n"
-        "{{range .Mounts}}{{if eq .Destination \"/data\"}}{{.Source}}{{end}}{{end}}"
+        '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}'
     )
-    identity = run(
-        [*docker, "inspect", config.container_name, "--format", identity_template], timeout=30
-    ).stdout.strip().splitlines()
-    expected_identity = ["true", REDROID_IMAGE, "true", str(config.container_data.resolve())]
+    identity = (
+        run(
+            [*docker, "inspect", config.container_name, "--format", identity_template],
+            timeout=30,
+        )
+        .stdout.strip()
+        .splitlines()
+    )
+    expected_identity = [
+        "true",
+        REDROID_IMAGE,
+        "true",
+        str(config.container_data.resolve()),
+    ]
     if identity != expected_identity:
         if launched:
             run([*docker, "rm", "-f", config.container_name], check=False, timeout=60)
@@ -536,14 +636,18 @@ def ensure_redroid(config: SetupConfig) -> tuple[list[str], bool, dict[str, Any]
             f"Refusing non-loopback or unexpected ReDroid ADB binding: {binding!r}; "
             f"expected {expected_binding!r}"
         )
-    return docker, launched, {
-        "name": config.container_name,
-        "image": REDROID_IMAGE,
-        "imageDigest": REDROID_IMAGE_DIGEST,
-        "adbBinding": binding,
-        "data": str(config.container_data),
-        "privileged": True,
-    }
+    return (
+        docker,
+        launched,
+        {
+            "name": config.container_name,
+            "image": REDROID_IMAGE,
+            "imageDigest": REDROID_IMAGE_DIGEST,
+            "adbBinding": binding,
+            "data": str(config.container_data),
+            "privileged": True,
+        },
+    )
 
 
 def choose_acceleration(requested: str, emulator: Path, env: Mapping[str, str]) -> str:
@@ -553,38 +657,71 @@ def choose_acceleration(requested: str, emulator: Path, env: Mapping[str, str]) 
     return "on" if check.returncode == 0 else "off"
 
 
-def emulator_command(config: SetupConfig, emulator: Path, acceleration: str) -> list[str]:
+def emulator_command(
+    config: SetupConfig, emulator: Path, acceleration: str
+) -> list[str]:
     gpu = "software" if config.gpu == "auto" and acceleration == "off" else config.gpu
     cores = min(os.cpu_count() or 2, 4)
     command = [
-        str(emulator), "-avd", config.avd,
-        "-port", str(config.console_port),
-        "-accel", acceleration,
-        "-no-window", "-no-audio", "-no-boot-anim",
-        "-gpu", gpu,
-        "-memory", "4096", "-cores", str(cores),
-        "-no-metrics", "-no-sim",
+        str(emulator),
+        "-avd",
+        config.avd,
+        "-port",
+        str(config.console_port),
+        "-accel",
+        acceleration,
+        "-no-window",
+        "-no-audio",
+        "-no-boot-anim",
+        "-gpu",
+        gpu,
+        "-memory",
+        "4096",
+        "-cores",
+        str(cores),
+        "-no-metrics",
+        "-no-sim",
     ]
     if config.reset:
         command.append("-wipe-data")
     if acceleration == "off":
-        command.extend([
-            "-no-snapshot", "-skin", "480x800", "-selinux", "permissive",
-            "-qemu", "-cpu", SOFTWARE_CPU,
-        ])
+        command.extend(
+            [
+                "-no-snapshot",
+                "-skin",
+                "480x800",
+                "-selinux",
+                "permissive",
+                "-qemu",
+                "-cpu",
+                SOFTWARE_CPU,
+            ]
+        )
     return command
 
 
 def _adb(
-    adb: Path, serial: str, *args: str, check: bool = True, timeout: float = 120,
+    adb: Path,
+    serial: str,
+    *args: str,
+    check: bool = True,
+    timeout: float = 120,
 ) -> subprocess.CompletedProcess[str]:
     return run([adb, "-s", serial, *args], check=check, timeout=timeout)
 
 
 def _adb_text(
-    adb: Path, serial: str, *args: str, check: bool = True, timeout: float = 120,
+    adb: Path,
+    serial: str,
+    *args: str,
+    check: bool = True,
+    timeout: float = 120,
 ) -> str:
-    return _adb(adb, serial, *args, check=check, timeout=timeout).stdout.strip().replace("\r", "")
+    return (
+        _adb(adb, serial, *args, check=check, timeout=timeout)
+        .stdout.strip()
+        .replace("\r", "")
+    )
 
 
 def wait_for_adb(adb: Path, serial: str, timeout: float) -> None:
@@ -594,7 +731,9 @@ def wait_for_adb(adb: Path, serial: str, timeout: float) -> None:
         if state == "device":
             return
         time.sleep(5)
-    raise SetupError(f"{serial} did not become available through ADB within {timeout:.0f}s")
+    raise SetupError(
+        f"{serial} did not become available through ADB within {timeout:.0f}s"
+    )
 
 
 def connect_container_adb(config: SetupConfig, adb: Path) -> None:
@@ -602,7 +741,10 @@ def connect_container_adb(config: SetupConfig, adb: Path) -> None:
     while time.monotonic() < deadline:
         _adb(adb, config.serial, "reconnect", check=False, timeout=10)
         run([adb, "connect", config.serial], check=False, timeout=10)
-        if _adb_text(adb, config.serial, "get-state", check=False, timeout=10) == "device":
+        if (
+            _adb_text(adb, config.serial, "get-state", check=False, timeout=10)
+            == "device"
+        ):
             return
         time.sleep(2)
     raise SetupError(
@@ -615,15 +757,24 @@ def bootstrap_software_emulator(config: SetupConfig, adb: Path) -> None:
     wait_for_adb(adb, config.serial, config.adb_timeout)
     root = _adb_text(adb, config.serial, "root", check=False, timeout=120)
     if "cannot run as root" in root.lower():
-        raise SetupError("Software bootstrap requires an Android userdebug image with adb root support")
+        raise SetupError(
+            "Software bootstrap requires an Android userdebug image with adb root support"
+        )
     wait_for_adb(adb, config.serial, config.adb_timeout)
 
     _adb(adb, config.serial, "shell", "setenforce", "0", timeout=30)
     _adb(
-        adb, config.serial, "shell", "setprop", "ro.hw_timeout_multiplier",
-        str(config.timeout_multiplier), timeout=30,
+        adb,
+        config.serial,
+        "shell",
+        "setprop",
+        "ro.hw_timeout_multiplier",
+        str(config.timeout_multiplier),
+        timeout=30,
     )
-    multiplier = _adb_text(adb, config.serial, "shell", "getprop", "ro.hw_timeout_multiplier")
+    multiplier = _adb_text(
+        adb, config.serial, "shell", "getprop", "ro.hw_timeout_multiplier"
+    )
     if multiplier != str(config.timeout_multiplier):
         raise SetupError(
             f"Failed to set ro.hw_timeout_multiplier: expected {config.timeout_multiplier}, got {multiplier!r}"
@@ -631,7 +782,9 @@ def bootstrap_software_emulator(config: SetupConfig, adb: Path) -> None:
     _adb(adb, config.serial, "shell", "setenforce", "1", timeout=30)
     enforcing = _adb_text(adb, config.serial, "shell", "getenforce")
     if enforcing != "Enforcing":
-        raise SetupError(f"Refusing to continue while SELinux is {enforcing or 'unknown'}")
+        raise SetupError(
+            f"Refusing to continue while SELinux is {enforcing or 'unknown'}"
+        )
 
     # ADB is available before Android finishes activating its APEX modules. Do
     # not call `stop` here unless system_server was already running: interrupting
@@ -654,18 +807,44 @@ def boot_state(config: SetupConfig, adb: Path, acceleration: str) -> dict[str, s
     state = {
         "adb": _adb_text(adb, config.serial, "get-state", check=False, timeout=10),
         "bootCompleted": _adb_text(
-            adb, config.serial, "shell", "getprop", "sys.boot_completed", check=False, timeout=10
+            adb,
+            config.serial,
+            "shell",
+            "getprop",
+            "sys.boot_completed",
+            check=False,
+            timeout=10,
         ),
         "systemServer": _adb_text(
-            adb, config.serial, "shell", "pidof", "system_server", check=False, timeout=10
+            adb,
+            config.serial,
+            "shell",
+            "pidof",
+            "system_server",
+            check=False,
+            timeout=10,
         ),
         "packageService": _adb_text(
-            adb, config.serial, "shell", "service", "check", "package", check=False, timeout=10
+            adb,
+            config.serial,
+            "shell",
+            "service",
+            "check",
+            "package",
+            check=False,
+            timeout=10,
         ),
-        "selinux": _adb_text(adb, config.serial, "shell", "getenforce", check=False, timeout=10),
+        "selinux": _adb_text(
+            adb, config.serial, "shell", "getenforce", check=False, timeout=10
+        ),
         "timeoutMultiplier": _adb_text(
-            adb, config.serial, "shell", "getprop", "ro.hw_timeout_multiplier",
-            check=False, timeout=10,
+            adb,
+            config.serial,
+            "shell",
+            "getprop",
+            "ro.hw_timeout_multiplier",
+            check=False,
+            timeout=10,
         ),
     }
     state["ready"] = str(
@@ -673,7 +852,8 @@ def boot_state(config: SetupConfig, adb: Path, acceleration: str) -> dict[str, s
         and state["bootCompleted"] == "1"
         and bool(state["systemServer"])
         and state["packageService"] == "Service package: found"
-        and state["selinux"] == ("Disabled" if config.backend == "container" else "Enforcing")
+        and state["selinux"]
+        == ("Disabled" if config.backend == "container" else "Enforcing")
         and (
             config.backend == "container"
             or acceleration != "off"
@@ -683,7 +863,9 @@ def boot_state(config: SetupConfig, adb: Path, acceleration: str) -> dict[str, s
     return state
 
 
-def wait_for_stable_boot(config: SetupConfig, adb: Path, acceleration: str) -> dict[str, str]:
+def wait_for_stable_boot(
+    config: SetupConfig, adb: Path, acceleration: str
+) -> dict[str, str]:
     deadline = time.monotonic() + config.boot_timeout
     last: dict[str, str] = {}
     while time.monotonic() < deadline:
@@ -703,27 +885,50 @@ def wait_for_stable_boot(config: SetupConfig, adb: Path, acceleration: str) -> d
                     "Android reached boot_completed but did not remain stable for 30 seconds: "
                     f"before={last}, after={stable}"
                 )
-            logs = _adb_text(adb, config.serial, "logcat", "-d", "-v", "brief", check=False, timeout=120)
+            logs = _adb_text(
+                adb,
+                config.serial,
+                "logcat",
+                "-d",
+                "-v",
+                "brief",
+                check=False,
+                timeout=120,
+            )
             marker = next((value for value in WATCHDOG_MARKERS if value in logs), None)
             if marker:
-                raise SetupError(f"Android watchdog failure detected after bootstrap: {marker}")
+                raise SetupError(
+                    f"Android watchdog failure detected after bootstrap: {marker}"
+                )
             return stable
         time.sleep(15)
-    raise SetupError(f"Android did not reach a stable boot within {config.boot_timeout:.0f}s: {last}")
+    raise SetupError(
+        f"Android did not reach a stable boot within {config.boot_timeout:.0f}s: {last}"
+    )
 
 
 def _release_apks(release: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    return [asset for asset in release.get("assets", []) if asset.get("name", "").endswith(".apk")]
+    return [
+        asset
+        for asset in release.get("assets", [])
+        if asset.get("name", "").endswith(".apk")
+    ]
 
 
 def select_release_asset(releases: Sequence[Mapping[str, Any]]) -> ReleaseAsset:
     """The APK of the newest stable release; desktop-only patch releases ship none."""
     payload = next(
-        (release for release in releases if not release.get("prerelease") and _release_apks(release)),
+        (
+            release
+            for release in releases
+            if not release.get("prerelease") and _release_apks(release)
+        ),
         None,
     )
     if payload is None:
-        raise SetupError(f"None of the {len(releases)} latest Obsidian releases ships an APK")
+        raise SetupError(
+            f"None of the {len(releases)} latest Obsidian releases ships an APK"
+        )
     candidates = _release_apks(payload)
     if len(candidates) != 1:
         raise SetupError(
@@ -731,7 +936,9 @@ def select_release_asset(releases: Sequence[Mapping[str, Any]]) -> ReleaseAsset:
         )
     asset = candidates[0]
     digest = str(asset.get("digest") or "")
-    if not digest.startswith("sha256:") or not re.fullmatch(r"[0-9a-fA-F]{64}", digest[7:]):
+    if not digest.startswith("sha256:") or not re.fullmatch(
+        r"[0-9a-fA-F]{64}", digest[7:]
+    ):
         raise SetupError("The latest Obsidian APK has no valid GitHub SHA-256 digest")
     return ReleaseAsset(
         name=asset["name"],
@@ -744,7 +951,10 @@ def select_release_asset(releases: Sequence[Mapping[str, Any]]) -> ReleaseAsset:
 def latest_obsidian_asset() -> ReleaseAsset:
     request = urllib.request.Request(
         OBSIDIAN_RELEASES_API,
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "obsidian-mobile-debug"},
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "obsidian-mobile-debug",
+        },
     )
     # This request is fixed to the official GitHub HTTPS API endpoint.
     with urllib.request.urlopen(  # nosec B310
@@ -753,16 +963,22 @@ def latest_obsidian_asset() -> ReleaseAsset:
         return select_release_asset(json.load(response))
 
 
-def verify_apk_signature(apksigner: Path, apk: Path, expected_signer: str) -> dict[str, str]:
+def verify_apk_signature(
+    apksigner: Path, apk: Path, expected_signer: str
+) -> dict[str, str]:
     result = run([apksigner, "verify", "--verbose", "--print-certs", apk], timeout=180)
     signers = re.findall(
         r"Signer #\d+ certificate SHA-256 digest: ([0-9a-fA-F]{64})", result.stdout
     )
     if len(signers) != 1:
-        raise SetupError("apksigner did not report exactly one recognizable signer certificate")
+        raise SetupError(
+            "apksigner did not report exactly one recognizable signer certificate"
+        )
     signer = signers[0].lower()
     if signer != expected_signer:
-        raise SetupError(f"Obsidian APK signer mismatch: expected {expected_signer}, got {signer}")
+        raise SetupError(
+            f"Obsidian APK signer mismatch: expected {expected_signer}, got {signer}"
+        )
     if "Verified using v2 scheme (APK Signature Scheme v2): true" not in result.stdout:
         raise SetupError("Obsidian APK did not verify with APK Signature Scheme v2")
     return {"signerSha256": signer, "schemeV2": "true"}
@@ -784,7 +1000,9 @@ def obtain_apk(config: SetupConfig, apksigner: Path) -> tuple[Path, dict[str, st
             _download(asset.url, apk)
     actual_digest = _hash_file(apk, "sha256")
     if actual_digest != expected_digest:
-        raise SetupError(f"Obsidian APK digest mismatch: expected {expected_digest}, got {actual_digest}")
+        raise SetupError(
+            f"Obsidian APK digest mismatch: expected {expected_digest}, got {actual_digest}"
+        )
     signature = verify_apk_signature(apksigner, apk, config.signer_sha256)
     return apk, {
         "version": version,
@@ -794,7 +1012,9 @@ def obtain_apk(config: SetupConfig, apksigner: Path) -> tuple[Path, dict[str, st
 
 
 def configure_webview_flags(
-    config: SetupConfig, adb: Path, flags: Sequence[str] = SOFTWARE_WEBVIEW_FLAGS,
+    config: SetupConfig,
+    adb: Path,
+    flags: Sequence[str] = SOFTWARE_WEBVIEW_FLAGS,
 ) -> list[str]:
     """Install verified userdebug-only WebView flags.
 
@@ -815,17 +1035,39 @@ def configure_webview_flags(
     with tempfile.TemporaryDirectory(prefix="omd-webview-") as temporary:
         source = Path(temporary) / "webview-command-line"
         source.write_text(contents)
-        _adb(adb, config.serial, "push", str(source), f"{WEBVIEW_COMMAND_LINE}.new", timeout=60)
+        _adb(
+            adb,
+            config.serial,
+            "push",
+            str(source),
+            f"{WEBVIEW_COMMAND_LINE}.new",
+            timeout=60,
+        )
     _adb(
-        adb, config.serial, "shell", "mv", f"{WEBVIEW_COMMAND_LINE}.new",
-        WEBVIEW_COMMAND_LINE, timeout=30,
-    )
-    _adb(
-        adb, config.serial, "shell", "chown", "root:root", WEBVIEW_COMMAND_LINE,
+        adb,
+        config.serial,
+        "shell",
+        "mv",
+        f"{WEBVIEW_COMMAND_LINE}.new",
+        WEBVIEW_COMMAND_LINE,
         timeout=30,
     )
     _adb(
-        adb, config.serial, "shell", "chmod", "0644", WEBVIEW_COMMAND_LINE,
+        adb,
+        config.serial,
+        "shell",
+        "chown",
+        "root:root",
+        WEBVIEW_COMMAND_LINE,
+        timeout=30,
+    )
+    _adb(
+        adb,
+        config.serial,
+        "shell",
+        "chmod",
+        "0644",
+        WEBVIEW_COMMAND_LINE,
         timeout=30,
     )
     installed = _adb_text(
@@ -852,13 +1094,25 @@ def own_scope_prefix(config: SetupConfig) -> list[str]:
     if platform.system() != "Linux" or not systemd_run:
         return []
     try:
-        probe = run([systemd_run, "--user", "--scope", "--quiet", "--collect", "true"], check=False, timeout=10)
+        probe = run(
+            [systemd_run, "--user", "--scope", "--quiet", "--collect", "true"],
+            check=False,
+            timeout=10,
+        )
     except SetupError:
         return []
     if probe.returncode != 0:
         return []
     unit = f"omd-emulator-{config.avd}-{config.console_port}"
-    return [systemd_run, "--user", "--scope", "--quiet", "--collect", f"--unit={unit}", "--"]
+    return [
+        systemd_run,
+        "--user",
+        "--scope",
+        "--quiet",
+        "--collect",
+        f"--unit={unit}",
+        "--",
+    ]
 
 
 def launch_emulator(config: SetupConfig, command: Sequence[str]) -> tuple[int, Path]:
@@ -886,7 +1140,9 @@ def launch_emulator(config: SetupConfig, command: Sequence[str]) -> tuple[int, P
 
 
 def terminate_launched_emulator(
-    pid: int, adb: Path | None = None, serial: str | None = None,
+    pid: int,
+    adb: Path | None = None,
+    serial: str | None = None,
 ) -> None:
     """Shut down the launched emulator cleanly, then use scoped fallbacks."""
     if adb is not None and serial is not None:
@@ -946,24 +1202,45 @@ def _running_avd(adb: Path, serial: str) -> str | None:
 
 
 def install_and_launch(
-    config: SetupConfig, adb: Path, apk: Path,
+    config: SetupConfig,
+    adb: Path,
+    apk: Path,
 ) -> tuple[int, str]:
     _adb(adb, config.serial, "install", "-r", str(apk), timeout=900)
     _adb(adb, config.serial, "logcat", "-c", check=False, timeout=30)
-    _adb(adb, config.serial, "shell", "am", "start", "-n", f"{config.bundle}/.MainActivity", timeout=120)
+    _adb(
+        adb,
+        config.serial,
+        "shell",
+        "am",
+        "start",
+        "-n",
+        f"{config.bundle}/.MainActivity",
+        timeout=120,
+    )
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
-        pid_text = _adb_text(adb, config.serial, "shell", "pidof", config.bundle, check=False, timeout=10)
+        pid_text = _adb_text(
+            adb, config.serial, "shell", "pidof", config.bundle, check=False, timeout=10
+        )
         if pid_text:
             pid = int(pid_text.split()[0])
             sockets = _adb_text(
-                adb, config.serial, "shell", "cat", "/proc/net/unix", check=False, timeout=30
+                adb,
+                config.serial,
+                "shell",
+                "cat",
+                "/proc/net/unix",
+                check=False,
+                timeout=30,
             )
             socket = f"webview_devtools_remote_{pid}"
             if socket in sockets:
                 return pid, socket
         time.sleep(5)
-    raise SetupError("Obsidian launched but did not expose a WebView DevTools socket within 300s")
+    raise SetupError(
+        "Obsidian launched but did not expose a WebView DevTools socket within 300s"
+    )
 
 
 def sandboxed_renderer_pid(services: str, bundle: str, app_uid: int) -> int | None:
@@ -977,22 +1254,37 @@ def sandboxed_renderer_pid(services: str, bundle: str, app_uid: int) -> int | No
     """
     user, app_id = divmod(app_uid, 100_000)
     header = f" u{user} {bundle}/org.chromium.content.app.SandboxedProcessService"
-    renderer = re.compile(rf"^\s*app=ProcessRecord\{{\S+ (\d+):\S*/u{user}a{app_id - 10_000}i\d+\}}", re.MULTILINE)
+    renderer = re.compile(
+        rf"^\s*app=ProcessRecord\{{\S+ (\d+):\S*/u{user}a{app_id - 10_000}i\d+\}}",
+        re.MULTILINE,
+    )
     # Every record starts with a "* ServiceRecord{" or "* Destroy ServiceRecord{" line.
-    for record in re.split(r"^\s*\*[^\n{]*ServiceRecord\{", services, flags=re.MULTILINE)[1:]:
+    for record in re.split(
+        r"^\s*\*[^\n{]*ServiceRecord\{", services, flags=re.MULTILINE
+    )[1:]:
         if header in record.split("\n", 1)[0] and (match := renderer.search(record)):
             return int(match.group(1))
     return None
 
 
 def wait_for_sandboxed_renderer(
-    config: SetupConfig, adb: Path, app_uid: int, timeout: float = 120,
+    config: SetupConfig,
+    adb: Path,
+    app_uid: int,
+    timeout: float = 120,
 ) -> int:
     deadline = time.monotonic() + timeout
     while True:
         services = _adb_text(
-            adb, config.serial, "shell", "dumpsys", "activity", "services", "SandboxedProcessService",
-            check=False, timeout=60,
+            adb,
+            config.serial,
+            "shell",
+            "dumpsys",
+            "activity",
+            "services",
+            "SandboxedProcessService",
+            check=False,
+            timeout=60,
         )
         pid = sandboxed_renderer_pid(services, config.bundle, app_uid)
         if pid is not None:
@@ -1005,7 +1297,9 @@ def wait_for_sandboxed_renderer(
 
 
 def verify_android_sandbox(
-    config: SetupConfig, adb: Path, app_pid: int,
+    config: SetupConfig,
+    adb: Path,
+    app_pid: int,
 ) -> dict[str, Any]:
     """Prove the installed app runs under its package UID with multiprocess WebView."""
     package = _adb_text(
@@ -1020,7 +1314,9 @@ def verify_android_sandbox(
     )
     process_uid_match = re.search(r"^Uid:\s+(\d+)", status, re.MULTILINE)
     if not process_uid_match:
-        raise SetupError(f"Could not determine Linux UID for Obsidian process {app_pid}")
+        raise SetupError(
+            f"Could not determine Linux UID for Obsidian process {app_pid}"
+        )
     process_uid = int(process_uid_match.group(1))
     if package_uid < 10_000 or process_uid != package_uid:
         raise SetupError(
@@ -1047,7 +1343,10 @@ def verify_android_sandbox(
 
 
 def verify_cdp_runtime(
-    config: SetupConfig, adb: Path, app_pid: int, socket: str,
+    config: SetupConfig,
+    adb: Path,
+    app_pid: int,
+    socket: str,
 ) -> dict[str, Any]:
     """Require two evaluations against one stable, crash-free CDP target.
 
@@ -1068,7 +1367,9 @@ def verify_cdp_runtime(
     try:
         port = int(forwarded.splitlines()[-1])
     except (ValueError, IndexError) as exc:
-        raise SetupError(f"ADB did not allocate a CDP forwarding port: {forwarded!r}") from exc
+        raise SetupError(
+            f"ADB did not allocate a CDP forwarding port: {forwarded!r}"
+        ) from exc
 
     results: list[Any] = []
     target_url = ""
@@ -1086,7 +1387,9 @@ def verify_cdp_runtime(
                 time.sleep(10)
                 continue
             if first != 2:
-                raise SetupError(f"Obsidian CDP returned an unexpected smoke result: {first!r}")
+                raise SetupError(
+                    f"Obsidian CDP returned an unexpected smoke result: {first!r}"
+                )
             if target_after_first != target:
                 _assert_cdp_health(config, adb, app_pid)
                 transitions += 1
@@ -1108,7 +1411,9 @@ def verify_cdp_runtime(
                 time.sleep(10)
                 continue
             if second != 2:
-                raise SetupError(f"Obsidian CDP returned an unexpected smoke result: {second!r}")
+                raise SetupError(
+                    f"Obsidian CDP returned an unexpected smoke result: {second!r}"
+                )
             if target_after_second != target:
                 _assert_cdp_health(config, adb, app_pid)
                 transitions += 1
@@ -1122,7 +1427,15 @@ def verify_cdp_runtime(
                 f"({transitions} target transitions)"
             )
     finally:
-        _adb(adb, config.serial, "forward", "--remove", f"tcp:{port}", check=False, timeout=30)
+        _adb(
+            adb,
+            config.serial,
+            "forward",
+            "--remove",
+            f"tcp:{port}",
+            check=False,
+            timeout=30,
+        )
 
     _assert_cdp_health(config, adb, app_pid)
     return {
@@ -1148,14 +1461,23 @@ def _assert_cdp_health(config: SetupConfig, adb: Path, app_pid: int) -> None:
     )
     marker = next((value for value in APP_CRASH_MARKERS if value in logs), None)
     if marker:
-        raise SetupError(f"Obsidian/WebView crash detected during CDP stability check: {marker}")
+        raise SetupError(
+            f"Obsidian/WebView crash detected during CDP stability check: {marker}"
+        )
 
 
 def capture_failure_diagnostics(config: SetupConfig, adb: Path) -> Path | None:
     """Persist isolated-runtime logcat before failure cleanup removes access."""
     try:
         result = _adb(
-            adb, config.serial, "logcat", "-d", "-v", "threadtime", check=False, timeout=120
+            adb,
+            config.serial,
+            "logcat",
+            "-d",
+            "-v",
+            "threadtime",
+            check=False,
+            timeout=120,
         )
         if not result.stdout.strip():
             return None
@@ -1179,9 +1501,13 @@ def setup(config: SetupConfig) -> dict[str, Any]:
             log_path: Path | None = None
             docker, container_launched, container_report = ensure_redroid(config)
             connect_container_adb(config, tools["adb"])
-            root = _adb_text(tools["adb"], config.serial, "root", check=False, timeout=120)
+            root = _adb_text(
+                tools["adb"], config.serial, "root", check=False, timeout=120
+            )
             if "cannot run as root" in root.lower():
-                raise SetupError("The pinned ReDroid image did not allow its expected adb root")
+                raise SetupError(
+                    "The pinned ReDroid image did not allow its expected adb root"
+                )
             wait_for_adb(tools["adb"], config.serial, config.adb_timeout)
         else:
             ensure_avd(config, tools["avdmanager"], tools["emulator"])
@@ -1219,19 +1545,29 @@ def setup(config: SetupConfig) -> dict[str, Any]:
         cdp_report = verify_cdp_runtime(config, tools["adb"], app_pid, socket)
         final_state = boot_state(config, tools["adb"], acceleration)
         if final_state["ready"] != "true":
-            raise SetupError(f"Android became unhealthy after installing Obsidian: {final_state}")
+            raise SetupError(
+                f"Android became unhealthy after installing Obsidian: {final_state}"
+            )
         if final_state["systemServer"] != stable["systemServer"]:
             raise SetupError(
                 "Android system_server restarted while installing Obsidian: "
                 f"before={stable['systemServer']}, after={final_state['systemServer']}"
             )
         logs = _adb_text(
-            tools["adb"], config.serial, "logcat", "-d", "-v", "brief",
-            check=False, timeout=120,
+            tools["adb"],
+            config.serial,
+            "logcat",
+            "-d",
+            "-v",
+            "brief",
+            check=False,
+            timeout=120,
         )
         marker = next((value for value in WATCHDOG_MARKERS if value in logs), None)
         if marker:
-            raise SetupError(f"Android watchdog failure detected after installing Obsidian: {marker}")
+            raise SetupError(
+                f"Android watchdog failure detected after installing Obsidian: {marker}"
+            )
 
         return {
             "ok": True,
@@ -1260,7 +1596,9 @@ def setup(config: SetupConfig) -> dict[str, Any]:
             "security": {
                 "selinux": final_state["selinux"],
                 "adbBinding": (
-                    container_report["adbBinding"] if container_report else config.serial
+                    container_report["adbBinding"]
+                    if container_report
+                    else config.serial
                 ),
                 "testOnlyPrivilegedContainer": config.backend == "container",
                 "androidSandbox": sandbox_report,
@@ -1287,7 +1625,10 @@ def setup_from_args(args: Any) -> int:
     try:
         report = setup(config_from_args(args))
     except KeyboardInterrupt:
-        print("Android setup interrupted; launched runtime cleanup completed", file=sys.stderr)
+        print(
+            "Android setup interrupted; launched runtime cleanup completed",
+            file=sys.stderr,
+        )
         return 130
     except SetupError as exc:
         raise SystemExit(str(exc)) from exc

@@ -1,4 +1,5 @@
 """Pure pieces of the verify loop: probe resolution, pass rules, CLI, events."""
+
 import argparse
 import asyncio
 import contextlib
@@ -54,8 +55,20 @@ def test_summarize_assertions():
 
 
 def test_cli_ios_verify_args():
-    args = parse("ios", "verify", "--plugin", "quickadd", "--repo", "/tmp/qa",
-                 "--probe", "core_smoke", "--probe", "./p.js", "--logs-seconds", "10")
+    args = parse(
+        "ios",
+        "verify",
+        "--plugin",
+        "quickadd",
+        "--repo",
+        "/tmp/qa",
+        "--probe",
+        "core_smoke",
+        "--probe",
+        "./p.js",
+        "--logs-seconds",
+        "10",
+    )
     assert args.cmd == "verify"
     assert args.plugin == "quickadd"
     assert args.probe == ["core_smoke", "./p.js"]
@@ -110,7 +123,10 @@ def _cdp_page(frames):
         if request.path == "/json":
             url = f"ws://127.0.0.1:{connection.local_address[1]}/devtools/page/1"
             return connection.respond(
-                HTTPStatus.OK, json.dumps([{"type": "page", "url": "url", "webSocketDebuggerUrl": url}])
+                HTTPStatus.OK,
+                json.dumps(
+                    [{"type": "page", "url": "url", "webSocketDebuggerUrl": url}]
+                ),
             )
 
     def handler(ws):
@@ -134,9 +150,18 @@ def test_ev_with_console_preserves_events_on_probe_exception():
 
     frames = [
         {"id": 1, "result": {}},
-        {"method": "Runtime.consoleAPICalled",
-         "params": {"type": "error", "args": [{"type": "string", "value": "diag"}]}},
-        {"id": 2, "result": {"exceptionDetails": {"exception": {"description": "Error: probe blew up"}}}},
+        {
+            "method": "Runtime.consoleAPICalled",
+            "params": {"type": "error", "args": [{"type": "string", "value": "diag"}]},
+        },
+        {
+            "id": 2,
+            "result": {
+                "exceptionDetails": {
+                    "exception": {"description": "Error: probe blew up"}
+                }
+            },
+        },
     ]
     events = []
 
@@ -156,8 +181,10 @@ def test_capture_console_events_collects_until_window_closes():
 
     frames = [
         {"id": 1, "result": {}},
-        {"method": "Runtime.consoleAPICalled",
-         "params": {"type": "log", "args": [{"type": "string", "value": "tail"}]}},
+        {
+            "method": "Runtime.consoleAPICalled",
+            "params": {"type": "log", "args": [{"type": "string", "value": "tail"}]},
+        },
     ]
 
     async def run():
@@ -220,9 +247,11 @@ def test_ios_cleanup_never_deletes_the_open_vault(monkeypatch):
     fake_ios(monkeypatch, phone)
     args = parse("ios", "verify", "--plugin", "quickadd", "--cleanup")
     summary, failures = {"vault": {"name": SCRATCH}}, []
-    outcome(verify._ios_restore_and_cleanup(
-        object(), args, summary, failures, False, None, cleanup=True
-    ))
+    outcome(
+        verify._ios_restore_and_cleanup(
+            object(), args, summary, failures, False, None, cleanup=True
+        )
+    )
     assert IOS_SCRATCH_DIR in phone.dirs
     assert summary["cleanup"]["attempted"] is False
     assert failures
@@ -233,9 +262,11 @@ def test_ios_cleanup_refuses_name_match_without_recorded_path(monkeypatch):
     fake_ios(monkeypatch, phone)
     args = parse("ios", "verify", "--plugin", "quickadd", "--cleanup")
     summary, failures = {"vault": {"name": SCRATCH}}, []
-    outcome(verify._ios_restore_and_cleanup(
-        object(), args, summary, failures, False, None, cleanup=True
-    ))
+    outcome(
+        verify._ios_restore_and_cleanup(
+            object(), args, summary, failures, False, None, cleanup=True
+        )
+    )
     assert IOS_SCRATCH_DIR in phone.dirs
     assert summary["cleanup"]["attempted"] is False
     assert failures
@@ -263,8 +294,12 @@ def test_android_verify_from_a_fresh_install_returns_to_no_vault(monkeypatch, ca
     assert summary["restore"] == {"attempted": True, "ok": True, "vaultName": None}
 
 
-def test_android_verify_ignores_a_selection_obsidian_could_not_open(monkeypatch, capsys):
-    phone = FakePhone(ANDROID_SCRATCH_DIR, {ANDROID_SCRATCH_DIR}, all_files_access=False)
+def test_android_verify_ignores_a_selection_obsidian_could_not_open(
+    monkeypatch, capsys
+):
+    phone = FakePhone(
+        ANDROID_SCRATCH_DIR, {ANDROID_SCRATCH_DIR}, all_files_access=False
+    )
     fake_android(monkeypatch, phone)
     args = parse("android", "verify", "--plugin", "quickadd", "--cleanup")
     assert outcome(verify.cmd_verify_android(args)) == 0
@@ -272,7 +307,9 @@ def test_android_verify_ignores_a_selection_obsidian_could_not_open(monkeypatch,
     assert phone.dirs == set()
 
 
-def test_android_verify_cleanup_refuses_while_scratch_is_still_loading(monkeypatch, capsys):
+def test_android_verify_cleanup_refuses_while_scratch_is_still_loading(
+    monkeypatch, capsys
+):
     monkeypatch.setattr(android, "RECONNECT_POLL_SECONDS", 0)
     phone = FakePhone(ANDROID_SCRATCH_DIR, {ANDROID_SCRATCH_DIR}, starting=True)
     fake_android(monkeypatch, phone)
@@ -297,9 +334,11 @@ def test_android_cleanup_never_deletes_the_open_vault(monkeypatch):
     args = parse("android", "verify", "--plugin", "quickadd", "--cleanup")
     summary = {"vault": {"name": SCRATCH, "path": ANDROID_SCRATCH_DIR}}
     failures = []
-    outcome(verify._android_restore_and_cleanup(
-        args, summary, failures, False, None, None, cleanup=True
-    ))
+    outcome(
+        verify._android_restore_and_cleanup(
+            args, summary, failures, False, None, None, cleanup=True
+        )
+    )
     assert ANDROID_SCRATCH_DIR in phone.dirs
     assert summary["cleanup"]["attempted"] is False
     assert failures
@@ -340,7 +379,11 @@ def test_restore_transport_error_keeps_json_and_scratch(platform, monkeypatch, c
     monkeypatch.setattr(phone, "ev", broken_restore)
     args = parse(platform, "verify", "--plugin", "quickadd", "--cleanup")
     try:
-        result = outcome(verify.cmd_verify_ios(object(), args) if platform == "ios" else verify.cmd_verify_android(args))
+        result = outcome(
+            verify.cmd_verify_ios(object(), args)
+            if platform == "ios"
+            else verify.cmd_verify_android(args)
+        )
     except WebSocketException:
         result = None
     output = capsys.readouterr().out
@@ -366,8 +409,14 @@ def test_same_name_wrong_restore_path_blocks_cleanup(platform, monkeypatch, caps
 
     monkeypatch.setattr(phone, "ev", wrong_vault)
     args = parse(platform, "verify", "--plugin", "quickadd", "--cleanup")
-    result = outcome(verify.cmd_verify_ios(object(), args) if platform == "ios" else verify.cmd_verify_android(args))
-    assert phone.dirs, "cleanup deleted scratch after restoring a same-name vault on different storage"
+    result = outcome(
+        verify.cmd_verify_ios(object(), args)
+        if platform == "ios"
+        else verify.cmd_verify_android(args)
+    )
+    assert phone.dirs, (
+        "cleanup deleted scratch after restoring a same-name vault on different storage"
+    )
     assert result == 2
     assert not json.loads(capsys.readouterr().out)["restore"]["ok"]
 
@@ -384,15 +433,25 @@ def test_failed_reload_exits_two(platform, monkeypatch, capsys):
 
     monkeypatch.setattr(ios if platform == "ios" else android, "enable_plugin", failure)
     args = parse(platform, "reload", "--plugin", "quickadd")
-    result = outcome(ios.cmd_reload(object(), args) if platform == "ios" else android.cmd_reload(args))
+    result = outcome(
+        ios.cmd_reload(object(), args)
+        if platform == "ios"
+        else android.cmd_reload(args)
+    )
     assert json.loads(capsys.readouterr().out)["ok"] is False
     assert result == 2, "failed reload reported success"
 
 
 @pytest.mark.parametrize("capture_only", [True, False])
 def test_runtime_enable_failure_is_reported(capture_only):
-    frames = [{"id": 1, "error": {"message": "Runtime disabled"}}, {"id": 2, "result": {}}]
-    with _cdp_page(frames) as port, pytest.raises(RuntimeError, match="Runtime disabled"):
+    frames = [
+        {"id": 1, "error": {"message": "Runtime disabled"}},
+        {"id": 2, "result": {}},
+    ]
+    with (
+        _cdp_page(frames) as port,
+        pytest.raises(RuntimeError, match="Runtime disabled"),
+    ):
         if capture_only:
             asyncio.run(android.capture_console_events(port, 0.1))
         else:
@@ -417,8 +476,14 @@ def test_android_no_switch_keeps_preexisting_scratch(monkeypatch):
     fake_android(monkeypatch, phone)
     args = parse("android", "verify", "--plugin", "quickadd", "--cleanup")
     summary = {"vault": {"name": SCRATCH, "path": ANDROID_SCRATCH_DIR}}
-    outcome(verify._android_restore_and_cleanup(args, summary, [], False, None, None, cleanup=True))
-    assert ANDROID_SCRATCH_DIR in phone.dirs, "cleanup ran without restoring the original vault"
+    outcome(
+        verify._android_restore_and_cleanup(
+            args, summary, [], False, None, None, cleanup=True
+        )
+    )
+    assert ANDROID_SCRATCH_DIR in phone.dirs, (
+        "cleanup ran without restoring the original vault"
+    )
     assert summary["cleanup"]["attempted"] is False
 
 
@@ -426,32 +491,52 @@ def test_android_no_switch_keeps_preexisting_scratch(monkeypatch):
 def test_verify_rejects_non_disposable_cleanup_before_writes(platform, monkeypatch):
     phone = FakePhone("documents/notes", set())
     (fake_ios if platform == "ios" else fake_android)(monkeypatch, phone)
-    args = parse(platform, "verify", "--plugin", "quickadd", "--vault", "Latest", "--confirm-real-vault", "--cleanup")
+    args = parse(
+        platform,
+        "verify",
+        "--plugin",
+        "quickadd",
+        "--vault",
+        "Latest",
+        "--confirm-real-vault",
+        "--cleanup",
+    )
     writes = []
     if platform == "ios":
         from obsidian_mobile_debug import ios
+
         provision = ios.provision_scratch_vault
 
         async def record(*args):
             writes.append(args)
             return await provision(*args)
+
         monkeypatch.setattr(ios, "provision_scratch_vault", record)
     else:
-        monkeypatch.setattr(android, "write_device_file", lambda path, _: writes.append(path))
-    result = outcome(verify.cmd_verify_ios(object(), args) if platform == "ios" else verify.cmd_verify_android(args))
+        monkeypatch.setattr(
+            android, "write_device_file", lambda path, _: writes.append(path)
+        )
+    result = outcome(
+        verify.cmd_verify_ios(object(), args)
+        if platform == "ios"
+        else verify.cmd_verify_android(args)
+    )
     assert not writes, "unsafe cleanup request wrote into a real vault"
     assert isinstance(result, SystemExit)
 
 
 def test_cleanup_transport_failure_emits_completed_verify_phases(monkeypatch, capsys):
     from websockets.exceptions import WebSocketException
+
     phone = FakePhone(f"{ANDROID_ROOT}/notes", set())
     fake_android(monkeypatch, phone)
     evaluate = phone.ev
+
     def disconnect(expr):
         if "forgot:" in expr:
             raise WebSocketException("disconnect")
         return evaluate(expr)
+
     monkeypatch.setattr(phone, "ev", disconnect)
     args = parse("android", "verify", "--plugin", "quickadd", "--cleanup")
     with pytest.raises(WebSocketException):

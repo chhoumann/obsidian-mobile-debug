@@ -17,6 +17,7 @@ adb/CDP errors are opaque and the hint is the value.
 Android has no backup/restore path (adb push is not snapshot-verified), so
 ``deploy`` targets a disposable scratch vault and requires --confirm-real-vault.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -65,7 +66,9 @@ def adb_bin() -> str:
         if candidate.is_file():
             return str(candidate)
     cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    candidate = cache / "obsidian-mobile-debug" / "android-sdk" / "platform-tools" / "adb"
+    candidate = (
+        cache / "obsidian-mobile-debug" / "android-sdk" / "platform-tools" / "adb"
+    )
     return str(candidate) if candidate.is_file() else "adb"
 
 
@@ -101,7 +104,10 @@ def guard_real_vault(vault_name: str, args: argparse.Namespace, operation: str) 
 def run_adb(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(
-            [adb_bin(), *args], check=check, text=True, capture_output=True,
+            [adb_bin(), *args],
+            check=check,
+            text=True,
+            capture_output=True,
         )
     except FileNotFoundError as exc:
         raise SystemExit(
@@ -109,7 +115,9 @@ def run_adb(args: list[str], *, check: bool = True) -> subprocess.CompletedProce
             "environment variable to its path."
         ) from exc
     except subprocess.CalledProcessError as exc:
-        raise SystemExit(f"adb {' '.join(args)} failed: {exc.stderr.strip() or exc}") from exc
+        raise SystemExit(
+            f"adb {' '.join(args)} failed: {exc.stderr.strip() or exc}"
+        ) from exc
 
 
 def adb_out(args: list[str], *, check: bool = True) -> str:
@@ -172,7 +180,9 @@ def discover_page_ws(port: int) -> tuple[str, str]:
     targets = cdp_targets(port)
     pages = [target for target in targets if target.get("type") == "page"]
     if not pages:
-        raise SystemExit(f"No CDP 'page' target found. Targets: {[t.get('type') for t in targets]}")
+        raise SystemExit(
+            f"No CDP 'page' target found. Targets: {[t.get('type') for t in targets]}"
+        )
     return pages[0]["webSocketDebuggerUrl"], pages[0].get("url", "")
 
 
@@ -184,14 +194,19 @@ def _cdp_connect(ws_url: str) -> Any:
     return connect(ws_url, max_size=None, open_timeout=20, proxy=None)
 
 
-async def ev(port: int, expr: str, *, timeout: float = 120.0, await_promise: bool = True) -> Any:
+async def ev(
+    port: int, expr: str, *, timeout: float = 120.0, await_promise: bool = True
+) -> Any:
     ws_url, _url = discover_page_ws(port)
     async with _cdp_connect(ws_url) as ws:
         return await _evaluate(ws, expr, timeout, await_promise)
 
 
 async def _evaluate(
-    ws: Any, expr: str, timeout: float, await_promise: bool,
+    ws: Any,
+    expr: str,
+    timeout: float,
+    await_promise: bool,
     events: list[dict[str, Any]] | None = None,
 ) -> Any:
     try:
@@ -200,23 +215,29 @@ async def _evaluate(
                 await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
                 await _receive(ws, 1, events)
             request_id = 1 if events is None else 2
-            await ws.send(json.dumps({
-                "id": request_id,
-                "method": "Runtime.evaluate",
-                "params": {
-                    "expression": expr,
-                    "returnByValue": True,
-                    "awaitPromise": await_promise,
-                    "allowUnsafeEvalBlockedByCSP": True,
-                    "userGesture": True,
-                },
-            }))
+            await ws.send(
+                json.dumps(
+                    {
+                        "id": request_id,
+                        "method": "Runtime.evaluate",
+                        "params": {
+                            "expression": expr,
+                            "returnByValue": True,
+                            "awaitPromise": await_promise,
+                            "allowUnsafeEvalBlockedByCSP": True,
+                            "userGesture": True,
+                        },
+                    }
+                )
+            )
             result = await _receive(ws, request_id, events)
     except TimeoutError as exc:
         raise TimeoutError(f"eval timed out after {timeout}s: {expr[:120]}") from exc
     if "exceptionDetails" in result:
         exc = result["exceptionDetails"]
-        raise RuntimeError(exc.get("exception", {}).get("description") or json.dumps(exc))
+        raise RuntimeError(
+            exc.get("exception", {}).get("description") or json.dumps(exc)
+        )
     return result.get("result", {}).get("value")
 
 
@@ -227,7 +248,9 @@ async def _receive(
     while True:
         response = json.loads(await ws.recv())
         if events is not None and response.get("method") == "Runtime.consoleAPICalled":
-            events.append(format_cdp_console_event(response.get("params") or {}, _utc_now_iso()))
+            events.append(
+                format_cdp_console_event(response.get("params") or {}, _utc_now_iso())
+            )
         if request_id is not None and response.get("id") == request_id:
             if "error" in response:
                 raise RuntimeError(f"CDP error: {response['error'].get('message')}")
@@ -236,11 +259,20 @@ async def _receive(
         await asyncio.sleep(0)
 
 
-CDP_LEVELS = {"log": "log", "info": "info", "warning": "warning", "error": "error",
-              "debug": "debug", "assert": "error", "trace": "debug"}
+CDP_LEVELS = {
+    "log": "log",
+    "info": "info",
+    "warning": "warning",
+    "error": "error",
+    "debug": "debug",
+    "assert": "error",
+    "trace": "debug",
+}
 
 
-def format_cdp_console_event(params: dict[str, Any], received_at: str) -> dict[str, Any]:
+def format_cdp_console_event(
+    params: dict[str, Any], received_at: str
+) -> dict[str, Any]:
     """One Runtime.consoleAPICalled event in the same shape as iOS console events."""
     from .console_fmt import render_arg_text, render_remote_object
 
@@ -278,7 +310,11 @@ async def capture_console_events(port: int, seconds: float) -> list[dict[str, An
 
 
 async def ev_with_console(
-    port: int, expr: str, *, timeout: float = 120.0, drain_seconds: float = 1.0,
+    port: int,
+    expr: str,
+    *,
+    timeout: float = 120.0,
+    drain_seconds: float = 1.0,
     events: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Evaluate JS while capturing console output on the SAME CDP socket.
@@ -307,10 +343,19 @@ def _transient_cdp_errors() -> tuple[type[BaseException], ...]:
     """What a CDP read raises while Obsidian reloads; worth retrying."""
     from websockets.exceptions import WebSocketException
 
-    return (SystemExit, TimeoutError, RuntimeError, OSError, ConnectionError, WebSocketException)
+    return (
+        SystemExit,
+        TimeoutError,
+        RuntimeError,
+        OSError,
+        ConnectionError,
+        WebSocketException,
+    )
 
 
-async def read_vault_name(port: int, timeout: float = VAULT_SWITCH_TIMEOUT) -> str | None:
+async def read_vault_name(
+    port: int, timeout: float = VAULT_SWITCH_TIMEOUT
+) -> str | None:
     """Name of the open vault, or None once Obsidian settles with no vault open."""
     deadline = time.monotonic() + timeout
     last = "no response"
@@ -323,12 +368,17 @@ async def read_vault_name(port: int, timeout: float = VAULT_SWITCH_TIMEOUT) -> s
         except _transient_cdp_errors() as exc:
             last = str(exc).split("\n")[0]
         await asyncio.sleep(RECONNECT_POLL_SECONDS)
-    raise SystemExit(f"Obsidian did not finish starting within {timeout:.0f}s ({last}).")
+    raise SystemExit(
+        f"Obsidian did not finish starting within {timeout:.0f}s ({last})."
+    )
 
 
 async def read_runtime_state(port: int, plugin: str | None) -> dict[str, Any]:
     await read_vault_name(port)
-    plugin_expr = "null" if not plugin else f"""(() => {{
+    plugin_expr = (
+        "null"
+        if not plugin
+        else f"""(() => {{
         const id = {js(plugin)};
         const p = app?.plugins?.plugins?.[id];
         return {{
@@ -339,7 +389,10 @@ async def read_runtime_state(port: int, plugin: str | None) -> dict[str, Any]:
             loadedVersion: p?.manifest?.version ?? null,
         }};
     }})()"""
-    return await ev(port, f"""(() => {{ const app = window.app; return {{
+    )
+    return await ev(
+        port,
+        f"""(() => {{ const app = window.app; return {{
         vaultOpen: Boolean(app),
         vaultName: app?.vault?.getName?.() ?? null,
         vaultBasePath: app?.vault?.adapter?.basePath ?? app?.vault?.adapter?.getBasePath?.() ?? null,
@@ -348,7 +401,8 @@ async def read_runtime_state(port: int, plugin: str | None) -> dict[str, Any]:
         installedPluginCount: Object.keys(app?.plugins?.plugins ?? {{}}).length,
         enabledPluginCount: Array.from(app?.plugins?.enabledPlugins ?? []).length,
         plugin: {plugin_expr},
-    }}; }})()""")
+    }}; }})()""",
+    )
 
 
 async def read_open_vault(port: int) -> tuple[str | None, str | None]:
@@ -359,8 +413,9 @@ async def read_open_vault(port: int) -> tuple[str | None, str | None]:
     return name, await ev(port, prov.CURRENT_SELECTED_VAULT_JS, timeout=10)
 
 
-async def wait_for_vault(port: int, expected_vault: str | None,
-                         timeout: float = VAULT_SWITCH_TIMEOUT) -> str | None:
+async def wait_for_vault(
+    port: int, expected_vault: str | None, timeout: float = VAULT_SWITCH_TIMEOUT
+) -> str | None:
     """Poll (reconnecting each time) until ``expected_vault`` is open; None means no vault."""
     deadline = time.monotonic() + timeout
     attempts: list[str] = []
@@ -370,12 +425,18 @@ async def wait_for_vault(port: int, expected_vault: str | None,
             if state["settled"] and state["name"] == expected_vault:
                 return expected_vault
             attempts.append(
-                f"open vault is {state['name']!r}" if state["settled"] else "Obsidian is starting"
+                f"open vault is {state['name']!r}"
+                if state["settled"]
+                else "Obsidian is starting"
             )
         except _transient_cdp_errors() as exc:
             attempts.append(str(exc).split("\n")[0])
         await asyncio.sleep(RECONNECT_POLL_SECONDS)
-    target = f"Vault {expected_vault!r} did not open" if expected_vault else "Obsidian did not close its vault"
+    target = (
+        f"Vault {expected_vault!r} did not open"
+        if expected_vault
+        else "Obsidian did not close its vault"
+    )
     raise SystemExit(
         f"{target} within {timeout:.0f}s.\n"
         f"Attempts: {attempts[-5:]}\n"
@@ -390,11 +451,14 @@ def grant_all_files_access(package: str) -> str:
     Obsidian ignores the selected vault and stays on onboarding or the vault
     chooser. Older Android has no such app-op; that reports "unavailable".
     """
-    mode = adb_out(["shell", "appops", "get", "--uid", package, ALL_FILES_ACCESS_OP], check=False)
+    mode = adb_out(
+        ["shell", "appops", "get", "--uid", package, ALL_FILES_ACCESS_OP], check=False
+    )
     if f"{ALL_FILES_ACCESS_OP}: allow" in mode:
         return "already-granted"
     granted = run_adb(
-        ["shell", "appops", "set", "--uid", package, ALL_FILES_ACCESS_OP, "allow"], check=False
+        ["shell", "appops", "set", "--uid", package, ALL_FILES_ACCESS_OP, "allow"],
+        check=False,
     )
     return "granted" if granted.returncode == 0 else "unavailable"
 
@@ -402,7 +466,9 @@ def grant_all_files_access(package: str) -> str:
 async def enable_plugin(port: int, plugin: str) -> dict[str, Any]:
     # setEnable(true) first: Restricted Mode adds the id to the list but will not
     # instantiate the plugin until community plugins are enabled.
-    return await ev(port, f"""(async () => {{
+    return await ev(
+        port,
+        f"""(async () => {{
         const id = {js(plugin)};
         try {{
             if (app.plugins.setEnable) await app.plugins.setEnable(true);
@@ -418,7 +484,8 @@ async def enable_plugin(port: int, plugin: str) -> dict[str, Any]:
                 version: app.plugins.plugins[id]?.manifest?.version ?? null,
             }};
         }} catch (e) {{ return {{ok: false, error: String((e && e.stack) || e)}}; }}
-    }})()""")
+    }})()""",
+    )
 
 
 # ---------- commands ----------
@@ -441,10 +508,14 @@ async def cmd_eval(args: argparse.Namespace) -> int:
         if not sys.stdin.isatty():
             expr = sys.stdin.read()
         else:
-            raise SystemExit("Provide a JS expression, --probe <file|name>, or JavaScript on stdin.")
+            raise SystemExit(
+                "Provide a JS expression, --probe <file|name>, or JavaScript on stdin."
+            )
 
     with cdp_forward(args.port, args.bundle):
-        result = await ev(args.port, expr, timeout=args.timeout, await_promise=not args.no_await)
+        result = await ev(
+            args.port, expr, timeout=args.timeout, await_promise=not args.no_await
+        )
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if isinstance(result, dict) and result.get("ok") is False:
         return 2
@@ -454,7 +525,13 @@ async def cmd_eval(args: argparse.Namespace) -> int:
 async def cmd_diagnose(args: argparse.Namespace) -> int:
     with cdp_forward(args.port, args.bundle) as pid:
         state = await read_runtime_state(args.port, args.plugin)
-    print(json.dumps({"pid": pid, "cdpPort": args.port, "runtime": state}, indent=2, ensure_ascii=False))
+    print(
+        json.dumps(
+            {"pid": pid, "cdpPort": args.port, "runtime": state},
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
     if not state.get("vaultOpen"):
         print(NO_VAULT_MESSAGE, file=sys.stderr)
     return 0
@@ -484,8 +561,11 @@ async def cmd_deploy(args: argparse.Namespace) -> int:
         state_before = await read_runtime_state(args.port, args.plugin)
         open_name = state_before.get("vaultName")
         open_path = state_before.get("vaultBasePath")
-        if (open_name != vault_name or not open_path
-                or canonical_vault_path(open_path) != canonical_vault_path(vault_path)):
+        if (
+            open_name != vault_name
+            or not open_path
+            or canonical_vault_path(open_path) != canonical_vault_path(vault_path)
+        ):
             raise SystemExit(
                 "Refusing to deploy: the open Android vault differs from --vault-path.\n"
                 f"--vault-path: {vault_path!r}\nOpen Obsidian vault: {open_name!r} ({open_path!r})\n"
@@ -522,12 +602,14 @@ def existing_vault_files(vault_path: str) -> set[str]:
     ``find`` exits non-zero when the vault does not exist yet; that is the normal
     first-provision case, so tolerate it and report an empty set.
     """
-    listing = adb_out(["shell", "find", shlex.quote(vault_path), "-type", "f"], check=False)
+    listing = adb_out(
+        ["shell", "find", shlex.quote(vault_path), "-type", "f"], check=False
+    )
     relpaths: set[str] = set()
     for line in listing.splitlines():
         line = line.strip()
         if line.startswith(vault_path + "/"):
-            relpaths.add(line[len(vault_path) + 1:])
+            relpaths.add(line[len(vault_path) + 1 :])
     return relpaths
 
 
@@ -564,12 +646,23 @@ async def cmd_provision(args: argparse.Namespace) -> int:
             open_name, open_path = await read_open_vault(args.port)
         if prov.android_vault_matches(open_name, open_path, vault_name, vault_path):
             prov.refuse_remove_open_vault(vault_name, open_path)
-        existed = bool(adb_out(["shell", "ls", "-d", shlex.quote(vault_path)], check=False))
+        existed = bool(
+            adb_out(["shell", "ls", "-d", shlex.quote(vault_path)], check=False)
+        )
         if existed:
             run_adb(["shell", "rm", "-rf", shlex.quote(vault_path)])
-        print(json.dumps({"action": "remove", "vaultPath": vault_path,
-                          "vaultName": vault_name, "vaultNameSource": vault_name_source,
-                          "removed": existed}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "action": "remove",
+                    "vaultPath": vault_path,
+                    "vaultName": vault_name,
+                    "vaultNameSource": vault_name_source,
+                    "removed": existed,
+                },
+                indent=2,
+            )
+        )
         return 0
 
     prov.guard_provision_vault(
@@ -595,7 +688,8 @@ async def cmd_provision(args: argparse.Namespace) -> int:
         with cdp_forward(args.port, args.bundle):
             opened = {"allFilesAccess": grant_all_files_access(args.bundle)}
             opened |= await ev(
-                args.port, prov.open_vault_js(vault_path, trust_plugins=bool(args.plugin))
+                args.port,
+                prov.open_vault_js(vault_path, trust_plugins=bool(args.plugin)),
             )
             await wait_for_vault(args.port, vault_name)
 
@@ -614,7 +708,9 @@ async def cmd_provision(args: argparse.Namespace) -> int:
     return 0
 
 
-def resolve_plugin_files_for_provision(args: argparse.Namespace) -> dict[str, str] | None:
+def resolve_plugin_files_for_provision(
+    args: argparse.Namespace,
+) -> dict[str, str] | None:
     """Resolve plugin artifacts only when --plugin was passed; None otherwise."""
     if not args.plugin:
         return None
@@ -625,10 +721,16 @@ def resolve_plugin_files_for_provision(args: argparse.Namespace) -> dict[str, st
 
 async def cmd_logs(args: argparse.Namespace) -> int:
     run_adb(["logcat", "-c"], check=False)
-    print(f"-- streaming Android logcat (Obsidian/WebView/crash lines) for {args.seconds}s --")
+    print(
+        f"-- streaming Android logcat (Obsidian/WebView/crash lines) for {args.seconds}s --"
+    )
     process = await asyncio.create_subprocess_exec(
-        adb_bin(), "logcat", "-v", "time",
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        adb_bin(),
+        "logcat",
+        "-v",
+        "time",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT,
     )
     assert process.stdout is not None  # stdout=PIPE
     tokens = ("obsidian", "webview", "chromium", "fatal", "crash")

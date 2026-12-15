@@ -1,4 +1,5 @@
 """Inspector session lock: contention, stale-lock recovery, release (issue #6)."""
+
 import json
 import os
 import subprocess
@@ -49,7 +50,10 @@ def test_contention_fails_fast_with_owner_details(lock_dir):
 
 
 def test_different_bundle_does_not_contend(lock_dir):
-    with lock.inspector_lock("dev", "md.obsidian"), lock.inspector_lock("dev", "other.bundle"):
+    with (
+        lock.inspector_lock("dev", "md.obsidian"),
+        lock.inspector_lock("dev", "other.bundle"),
+    ):
         pass
 
 
@@ -71,7 +75,9 @@ def test_stale_lock_file_from_dead_process_is_recovered(lock_dir):
     """A leftover file whose writer died holds no flock, so acquisition succeeds."""
     path = lock.lock_path("dev", "bundle")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"pid": 999999999, "command": "omd ios logs"}), encoding="utf-8")
+    path.write_text(
+        json.dumps({"pid": 999999999, "command": "omd ios logs"}), encoding="utf-8"
+    )
     with lock.inspector_lock("dev", "bundle"):
         owner = json.loads(path.read_text(encoding="utf-8"))
         assert owner["pid"] == os.getpid()
@@ -124,7 +130,10 @@ def test_cross_process_contention(lock_dir):
     """)
     with lock.inspector_lock("dev", "bundle"):
         result = subprocess.run(
-            [sys.executable, "-c", child], check=False, text=True, capture_output=True,
+            [sys.executable, "-c", child],
+            check=False,
+            text=True,
+            capture_output=True,
             env={**os.environ, "OMD_LOCK_DIR": str(lock_dir)},
         )
     assert result.returncode == 3

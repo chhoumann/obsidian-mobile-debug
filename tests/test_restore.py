@@ -1,4 +1,5 @@
 """Run the restore command against a local directory standing in for AFC."""
+
 import json
 import os
 import shutil
@@ -78,10 +79,15 @@ def restore(monkeypatch, tmp_path):
     local.mkdir()
     (local / "main.js").write_bytes(b"backup")
     manifest = {
-        "pluginId": "demo", "vaultName": "Notes", "remotePluginDir": REMOTE,
-        "remotePluginDirExisted": True, "fileManifest": ios.collect_local_file_manifest(local),
+        "pluginId": "demo",
+        "vaultName": "Notes",
+        "remotePluginDir": REMOTE,
+        "remotePluginDirExisted": True,
+        "fileManifest": ios.collect_local_file_manifest(local),
     }
-    args = build_parser().parse_args(["ios", "restore", "--backup", str(tmp_path), "--no-reload"])
+    args = build_parser().parse_args(
+        ["ios", "restore", "--backup", str(tmp_path), "--no-reload"]
+    )
 
     def run():
         (tmp_path / "backup-manifest.json").write_text(json.dumps(manifest))
@@ -90,7 +96,10 @@ def restore(monkeypatch, tmp_path):
     return afc, local, manifest, run
 
 
-@pytest.mark.parametrize("damage", ["missing", "corrupt", "missing_flag", "missing_hashes", "inconsistent", "symlink"])
+@pytest.mark.parametrize(
+    "damage",
+    ["missing", "corrupt", "missing_flag", "missing_hashes", "inconsistent", "symlink"],
+)
 def test_bad_backup_never_mutates_device(restore, damage):
     afc, local, manifest, run = restore
     if damage == "missing":
@@ -145,8 +154,12 @@ def test_restore_explicitly_absent_plugin(restore):
 def test_manifest_cannot_target_parent_folder(restore):
     afc, local, manifest, run = restore
     shutil.rmtree(local)
-    manifest.update(pluginId="../plugins/demo", remotePluginDir=REMOTE.replace("/demo", "/../plugins/demo"),
-                    remotePluginDirExisted=False, fileManifest={})
+    manifest.update(
+        pluginId="../plugins/demo",
+        remotePluginDir=REMOTE.replace("/demo", "/../plugins/demo"),
+        remotePluginDirExisted=False,
+        fileManifest={},
+    )
     result = run()
     assert afc.mutations == [], "parent segment in plugin ID authorized a delete"
     assert isinstance(result, SystemExit)

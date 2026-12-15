@@ -7,6 +7,7 @@ shared-storage vault and stays on onboarding) and a vault still loading, when
 no vault is open yet but Obsidian has not settled either. The command under
 test runs for real against it.
 """
+
 import contextlib
 import json
 import re
@@ -22,7 +23,9 @@ ANDROID_SCRATCH_DIR = f"{ANDROID_ROOT}/{SCRATCH}"
 
 
 class FakePhone:
-    def __init__(self, selected, dirs, loaded=None, all_files_access=True, starting=False):
+    def __init__(
+        self, selected, dirs, loaded=None, all_files_access=True, starting=False
+    ):
         self.selected = selected
         self.dirs = set(dirs)
         # A vault still loaded after its localStorage selection was cleared.
@@ -60,7 +63,10 @@ class FakePhone:
         return {"ok": True}
 
     def runtime(self):
-        return {"vaultName": self.vault_name, "plugin": {"enabled": True, "instantiated": True}}
+        return {
+            "vaultName": self.vault_name,
+            "plugin": {"enabled": True, "instantiated": True},
+        }
 
 
 def outcome(coro):
@@ -166,10 +172,11 @@ def fake_android(monkeypatch, phone):
     monkeypatch.setattr(android, "ev_with_console", ev_with_console)
     monkeypatch.setattr(android, "read_runtime_state", read_runtime_state)
     monkeypatch.setattr(android, "enable_plugin", enable_plugin)
-    monkeypatch.setattr(android, "resolve_plugin_files_for_provision", lambda _a: {"main.js": "m"})
+    monkeypatch.setattr(
+        android, "resolve_plugin_files_for_provision", lambda _a: {"main.js": "m"}
+    )
     monkeypatch.setattr(android, "existing_vault_files", lambda _path: set())
     monkeypatch.setattr(android, "write_device_file", write_device_file)
     monkeypatch.setattr(android, "push_plugin_files", lambda *_a: None)
     monkeypatch.setattr(android, "adb_out", adb_out)
     monkeypatch.setattr(android, "run_adb", run_adb)
-

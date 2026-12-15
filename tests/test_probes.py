@@ -1,4 +1,5 @@
 """Probe resolution: filesystem paths, bundled names, and error surface."""
+
 import pytest
 
 from obsidian_mobile_debug import probes
