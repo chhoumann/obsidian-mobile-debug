@@ -167,7 +167,7 @@ def test_ev_with_console_preserves_events_on_probe_exception():
 
     async def run():
         with _cdp_page(frames) as port:
-            await android.ev_with_console(port, "boom()", timeout=5, events=events)
+            await android.ev_with_console(port, "boom()", eval_timeout=5, events=events)
 
     with pytest.raises(RuntimeError, match="probe blew up"):
         asyncio.run(run())
@@ -205,7 +205,7 @@ def test_ev_ignores_proxy_environment(monkeypatch):
 
     async def run():
         with _cdp_page([{"id": 1, "result": {"result": {"value": 2}}}]) as port:
-            return await android.ev(port, "1 + 1", timeout=5)
+            return await android.ev(port, "1 + 1", eval_timeout=5)
 
     assert asyncio.run(run()) == 2
 
@@ -468,7 +468,7 @@ def test_unrelated_events_do_not_extend_eval_deadline():
         yield {"id": 1, "result": {"result": {"value": "too late"}}}
 
     with _cdp_page(frames()) as port, pytest.raises(TimeoutError):
-        asyncio.run(android.ev(port, "slow()", timeout=0.1))
+        asyncio.run(android.ev(port, "slow()", eval_timeout=0.1))
 
 
 def test_android_no_switch_keeps_preexisting_scratch(monkeypatch):

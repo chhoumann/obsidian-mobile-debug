@@ -493,7 +493,7 @@ def test_buffered_events_cannot_starve_eval_timeout(monkeypatch):
     monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
     monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
     with pytest.raises(TimeoutError):
-        asyncio.run(android.ev(9333, "pending()", timeout=0))
+        asyncio.run(android.ev(9333, "pending()", eval_timeout=0))
 
 
 @pytest.mark.parametrize("enabled", [False, True])

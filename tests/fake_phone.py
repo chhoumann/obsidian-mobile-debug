@@ -107,7 +107,7 @@ def fake_ios(monkeypatch, phone):
         phone.dirs.add(f"/Documents/{name}")
         return {"plugin": {"pushed": {"main.js": {"ok": True}}}}
 
-    async def ev(_session, expr, timeout=30.0):
+    async def ev(_session, expr, eval_timeout=30.0):
         return phone.ev(expr)
 
     async def read_vault_identity(_session):
@@ -136,10 +136,10 @@ def fake_android(monkeypatch, phone):
     def cdp_forward(_port, _package):
         yield 4242
 
-    async def ev(_port, expr, *, timeout=120.0, await_promise=True):
+    async def ev(_port, expr, *, eval_timeout=120.0, await_promise=True):
         return phone.ev(expr)
 
-    async def ev_with_console(_port, expr, *, timeout=120.0, events=None):
+    async def ev_with_console(_port, expr, *, eval_timeout=120.0, events=None):
         return phone.ev(expr), []
 
     async def read_runtime_state(_port, _plugin):

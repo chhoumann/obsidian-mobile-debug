@@ -4,7 +4,7 @@ version = "0.2.0"
 description = "Debug Obsidian WebViews on iPhone, Android devices, emulators, and test containers."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Christian B. B. Houmann", email = "christian@bagerbach.com" }]
 keywords = ["obsidian", "ios", "android", "webview", "debugging", "pymobiledevice3", "cdp"]
@@ -12,7 +12,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3 :: Only",
     "Topic :: Software Development :: Debuggers",
 ]
@@ -39,11 +38,8 @@ Repository = "https://github.com/chhoumann/obsidian-mobile-debug"
 omd = "obsidian_mobile_debug.cli:main"
 
 [build-system]
-requires = ["hatchling>=1.27"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-packages = ["src/obsidian_mobile_debug"]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
 
 [tool.uv]
 exclude-newer = "7 days"
@@ -52,6 +48,9 @@ constraint-dependencies = ["certifi>=2026.10.19"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff.lint]
+extend-select = ["ASYNC", "SIM"]
 
 [tool.ty.analysis]
 # Android-only environments omit the lazy iOS transport imports.

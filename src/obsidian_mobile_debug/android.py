@@ -195,22 +195,22 @@ def _cdp_connect(ws_url: str) -> Any:
 
 
 async def ev(
-    port: int, expr: str, *, timeout: float = 120.0, await_promise: bool = True
+    port: int, expr: str, *, eval_timeout: float = 120.0, await_promise: bool = True
 ) -> Any:
     ws_url, _url = discover_page_ws(port)
     async with _cdp_connect(ws_url) as ws:
-        return await _evaluate(ws, expr, timeout, await_promise)
+        return await _evaluate(ws, expr, eval_timeout, await_promise)
 
 
 async def _evaluate(
     ws: Any,
     expr: str,
-    timeout: float,
+    eval_timeout: float,
     await_promise: bool,
     events: list[dict[str, Any]] | None = None,
 ) -> Any:
     try:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(eval_timeout):
             if events is not None:
                 await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
                 await _receive(ws, 1, events)
@@ -232,7 +232,9 @@ async def _evaluate(
             )
             result = await _receive(ws, request_id, events)
     except TimeoutError as exc:
-        raise TimeoutError(f"eval timed out after {timeout}s: {expr[:120]}") from exc
+        raise TimeoutError(
+            f"eval timed out after {eval_timeout}s: {expr[:120]}"
+        ) from exc
     if "exceptionDetails" in result:
         exc = result["exceptionDetails"]
         raise RuntimeError(
@@ -313,7 +315,7 @@ async def ev_with_console(
     port: int,
     expr: str,
     *,
-    timeout: float = 120.0,
+    eval_timeout: float = 120.0,
     drain_seconds: float = 1.0,
     events: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
@@ -331,7 +333,7 @@ async def ev_with_console(
     events = events if events is not None else []
     ws_url, _url = discover_page_ws(port)
     async with _cdp_connect(ws_url) as ws:
-        value = await _evaluate(ws, expr, timeout, True, events)
+        value = await _evaluate(ws, expr, eval_timeout, True, events)
         if drain_seconds:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(drain_seconds):
@@ -353,15 +355,13 @@ def _transient_cdp_errors() -> tuple[type[BaseException], ...]:
     )
 
 
-async def read_vault_name(
-    port: int, timeout: float = VAULT_SWITCH_TIMEOUT
-) -> str | None:
+async def read_vault_name(port: int) -> str | None:
     """Name of the open vault, or None once Obsidian settles with no vault open."""
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
     last = "no response"
     while time.monotonic() < deadline:
         try:
-            state = await ev(port, VAULT_STATE_JS, timeout=10)
+            state = await ev(port, VAULT_STATE_JS, eval_timeout=10)
             if state["settled"]:
                 return state["name"]
             last = "Obsidian is still starting"
@@ -369,7 +369,7 @@ async def read_vault_name(
             last = str(exc).split("\n")[0]
         await asyncio.sleep(RECONNECT_POLL_SECONDS)
     raise SystemExit(
-        f"Obsidian did not finish starting within {timeout:.0f}s ({last})."
+        f"Obsidian did not finish starting within {VAULT_SWITCH_TIMEOUT:.0f}s ({last})."
     )
 
 
@@ -410,18 +410,16 @@ async def read_open_vault(port: int) -> tuple[str | None, str | None]:
     from . import provision as prov
 
     name = await read_vault_name(port)
-    return name, await ev(port, prov.CURRENT_SELECTED_VAULT_JS, timeout=10)
+    return name, await ev(port, prov.CURRENT_SELECTED_VAULT_JS, eval_timeout=10)
 
 
-async def wait_for_vault(
-    port: int, expected_vault: str | None, timeout: float = VAULT_SWITCH_TIMEOUT
-) -> str | None:
+async def wait_for_vault(port: int, expected_vault: str | None) -> str | None:
     """Poll (reconnecting each time) until ``expected_vault`` is open; None means no vault."""
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
     attempts: list[str] = []
     while time.monotonic() < deadline:
         try:
-            state = await ev(port, VAULT_STATE_JS, timeout=10)
+            state = await ev(port, VAULT_STATE_JS, eval_timeout=10)
             if state["settled"] and state["name"] == expected_vault:
                 return expected_vault
             attempts.append(
@@ -438,7 +436,7 @@ async def wait_for_vault(
         else "Obsidian did not close its vault"
     )
     raise SystemExit(
-        f"{target} within {timeout:.0f}s.\n"
+        f"{target} within {VAULT_SWITCH_TIMEOUT:.0f}s.\n"
         f"Attempts: {attempts[-5:]}\n"
         "The app may be showing onboarding or the vault chooser - check the device screen."
     )
@@ -517,7 +515,10 @@ async def cmd_eval(args: argparse.Namespace) -> int:
     with cdp_forward(args.port, args.bundle):
         try:
             result = await ev(
-                args.port, expr, timeout=args.timeout, await_promise=not args.no_await
+                args.port,
+                expr,
+                eval_timeout=args.timeout,
+                await_promise=not args.no_await,
             )
         except TimeoutError as exc:
             print(exc, file=sys.stderr)
@@ -675,7 +676,7 @@ async def cmd_provision(args: argparse.Namespace) -> int:
         vault_name, confirm_real=args.confirm_real_vault, test_vault=args.test_vault
     )
     files = resolve_plugin_files_for_provision(args)
-    data_seed = Path(args.data).expanduser().read_bytes() if args.data else None
+    data_seed = await prov.read_data_seed(args.data)
 
     skeleton = prov.vault_skeleton(args.plugin, data_seed)
     existing = existing_vault_files(vault_path)

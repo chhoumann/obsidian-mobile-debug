@@ -181,7 +181,7 @@ def test_slow_inspector_poll_counts_towards_eval_deadline():
                 return '{"ok":"42"}'
 
     with pytest.raises(TimeoutError, match="eval timed out"):
-        asyncio.run(ios.ev(SlowInspector(), "slow()", timeout=0.03))
+        asyncio.run(ios.ev(SlowInspector(), "slow()", eval_timeout=0.03))
 
 
 def test_missing_ios_dependency_explains_extra(monkeypatch):

@@ -34,7 +34,6 @@ import contextlib
 import json
 import shlex
 import time
-from pathlib import Path
 from typing import Any
 
 from websockets.exceptions import WebSocketException
@@ -111,7 +110,6 @@ async def _with_vault_session(
     bundle: str,
     expected_vault: str,
     body: Any,
-    timeout: float = VAULT_SWITCH_TIMEOUT,
 ) -> Any:
     """Run ``body(session, identity)`` in a session where ``expected_vault`` is open.
 
@@ -123,7 +121,7 @@ async def _with_vault_session(
     """
     from . import ios
 
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
     attempts: list[str] = []
     while True:
         matched = False
@@ -151,7 +149,7 @@ async def _with_vault_session(
             attempts.append(str(exc).split("\n")[0])
         if time.monotonic() > deadline:
             raise SystemExit(
-                f"Vault {expected_vault!r} did not open within {timeout:.0f}s.\n"
+                f"Vault {expected_vault!r} did not open within {VAULT_SWITCH_TIMEOUT:.0f}s.\n"
                 f"Attempts: {attempts[-5:]}\n"
                 "The app may be showing the vault chooser - check the phone screen."
             )
@@ -199,7 +197,7 @@ def _ios_runtime_phase(args: argparse.Namespace, probes: list[tuple[str, str]]):
             started = time.monotonic()
             report: dict[str, Any] = {"probe": ref}
             try:
-                value = await ios.ev(session, source, timeout=args.probe_timeout)
+                value = await ios.ev(session, source, eval_timeout=args.probe_timeout)
                 report["ok"] = probe_passed(value)
                 report["result"] = value
             except (RuntimeError, TimeoutError) as exc:
@@ -229,7 +227,7 @@ async def cmd_verify_ios(lockdown: Any, args: argparse.Namespace) -> int:
 
     probes = resolve_probes(args)
     files = ios.resolve_plugin_files(args)
-    data_seed = Path(args.data).expanduser().read_bytes() if args.data else None
+    data_seed = await prov.read_data_seed(args.data)
     vault_name, vault_name_source = prov.resolve_vault_name(args.vault, args.plugin)
     prov.guard_provision_vault(
         vault_name, confirm_real=args.confirm_real_vault, test_vault=args.test_vault
@@ -471,7 +469,7 @@ async def cmd_verify_android(args: argparse.Namespace) -> int:
     files = android.resolve_plugin_files_for_provision(args)
     if not files:
         raise SystemExit("verify needs --plugin plus --repo (or --main/--manifest)")
-    data_seed = Path(args.data).expanduser().read_bytes() if args.data else None
+    data_seed = await prov.read_data_seed(args.data)
     vault_name, vault_name_source = prov.resolve_vault_name(args.vault, args.plugin)
     prov.guard_provision_vault(
         vault_name, confirm_real=args.confirm_real_vault, test_vault=args.test_vault
@@ -571,7 +569,7 @@ async def cmd_verify_android(args: argparse.Namespace) -> int:
                     value, _events = await android.ev_with_console(
                         args.port,
                         source,
-                        timeout=args.probe_timeout,
+                        eval_timeout=args.probe_timeout,
                         events=console,
                     )
                     report["ok"] = probe_passed(value)
