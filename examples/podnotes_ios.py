@@ -64,7 +64,7 @@ async def open_session(inspector):
 
 
 # ---------- robust async-aware eval (stash + poll; dodges null/promise quirks) ----------
-async def ev(session, expr, timeout=30.0):
+async def ev(session, expr):
     kickoff = (
         f"(()=>{{window.{TOKEN}=undefined;"
         f"(async()=>{{try{{window.{TOKEN}={{ok:JSON.stringify(await ({expr}))}}}}"
@@ -73,7 +73,7 @@ async def ev(session, expr, timeout=30.0):
     await session.runtime_evaluate(kickoff, return_by_value=True)
     waited = 0.0
     poll = f"JSON.stringify(window.{TOKEN}===undefined?null:window.{TOKEN})"
-    while waited < timeout:
+    while waited < 30.0:
         r = await session.runtime_evaluate(poll, return_by_value=True)
         if r and r != "null":
             obj = json.loads(r)
@@ -155,11 +155,11 @@ async def cmd_deploy(lockdown):
             await afc.makedirs(pdir)
 
         files = dict(LOCAL_FILES)
-        if os.path.isfile(STYLES_SRC):
+        if await asyncio.to_thread(os.path.isfile, STYLES_SRC):
             files["styles.css"] = STYLES_SRC
 
         for name, path in files.items():
-            data = Path(path).read_bytes()
+            data = await asyncio.to_thread(Path(path).read_bytes)
             got = await afc_put(afc, f"{pdir}/{name}", data)
             flag = "OK" if got == len(data) else f"MISMATCH (want {len(data)})"
             print(f"   pushed {name:13} {got}B  {flag}")

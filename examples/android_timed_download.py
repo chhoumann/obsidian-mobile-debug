@@ -36,7 +36,7 @@ async def main():
     ws = await connect(page_ws(), max_size=None, open_timeout=20, proxy=None)
     _id = 0
 
-    async def ev(expr, await_promise=True, timeout=30):
+    async def ev(expr, await_promise=True):
         nonlocal _id
         _id += 1
         mid = _id
@@ -56,7 +56,7 @@ async def main():
             )
         )
         while True:
-            r = json.loads(await asyncio.wait_for(ws.recv(), timeout))
+            r = json.loads(await asyncio.wait_for(ws.recv(), 30))
             if r.get("id") == mid:
                 res = r.get("result", {})
                 if "exceptionDetails" in res:

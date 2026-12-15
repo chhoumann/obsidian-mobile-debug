@@ -237,7 +237,7 @@ async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
 
 
 # ---------- robust async-aware eval (base64 chunk + stash-and-poll) ----------
-async def ev(session: Any, expr: str, timeout: float = 30.0) -> Any:
+async def ev(session: Any, expr: str, eval_timeout: float = 30.0) -> Any:
     """Evaluate JS against the page, awaiting promises and surviving WebKit quirks.
 
     The bundled pymobiledevice3 throws ``KeyError: 'preview'`` on a JS ``null``
@@ -247,10 +247,12 @@ async def ev(session: Any, expr: str, timeout: float = 30.0) -> Any:
     and multi-statement probe files (they are wrapped in ``return await (...)``).
     """
     try:
-        async with asyncio.timeout(timeout):
+        async with asyncio.timeout(eval_timeout):
             return await _evaluate(session, expr)
     except TimeoutError as exc:
-        raise TimeoutError(f"eval timed out after {timeout}s: {expr[:120]}") from exc
+        raise TimeoutError(
+            f"eval timed out after {eval_timeout}s: {expr[:120]}"
+        ) from exc
 
 
 async def _evaluate(session: Any, expr: str) -> Any:
@@ -526,7 +528,7 @@ async def cmd_eval(lockdown: Any, args: argparse.Namespace) -> int:
             )
 
     async with inspector_session(lockdown, args.bundle) as (_target, session):
-        result = await ev(session, expr, timeout=args.timeout)
+        result = await ev(session, expr, eval_timeout=args.timeout)
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if isinstance(result, dict) and result.get("ok") is False:
         return 2
@@ -635,7 +637,9 @@ async def cmd_deploy(lockdown: Any, args: argparse.Namespace) -> int:
             pushed: dict[str, Any] = {}
             for name, path in files.items():
                 pushed[name] = await afc_put_verified(
-                    afc, f"{pdir}/{name}", Path(path).read_bytes()
+                    afc,
+                    f"{pdir}/{name}",
+                    await asyncio.to_thread(Path(path).read_bytes),
                 )
             pushed[".hotreload"] = await afc_put_verified(
                 afc, f"{pdir}/.hotreload", b""
@@ -687,14 +691,13 @@ async def _stage_and_swap(
         await afc.rm(stage)
 
 
-async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
-    source = Path(args.backup).expanduser() if args.backup else latest_backup()
+def _load_backup(backup: str | None) -> tuple[Path, dict[str, Any]]:
+    source = Path(backup).expanduser() if backup else latest_backup()
     manifest_path = source / "backup-manifest.json"
     if not manifest_path.is_file():
         raise SystemExit(f"Backup manifest not found: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    remote_plugin_dir = manifest["remotePluginDir"]
     plugin = manifest["pluginId"]
     vault_name = manifest.get("vaultName")
     validate_segment(plugin, "Plugin ID")
@@ -718,6 +721,14 @@ async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
             "Backup contains plugin files but records no original plugin directory."
         )
 
+    return local_plugin_dir, manifest
+
+
+async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
+    local_plugin_dir, manifest = await asyncio.to_thread(_load_backup, args.backup)
+    plugin = manifest["pluginId"]
+    vault_name = manifest["vaultName"]
+    remote_plugin_dir = manifest["remotePluginDir"]
     expected_device = manifest.get("deviceId")
     current_device = device_id(lockdown)
     if expected_device and expected_device != current_device and not args.force:
@@ -735,8 +746,10 @@ async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
                 "Backup plugin path does not match the connected device's current vault path.\n"
                 f"backup={remote_plugin_dir} current={expected_dir}"
             )
-        if existed:
-            await _stage_and_swap(afc, local_plugin_dir, remote_plugin_dir, expected)
+        if manifest["remotePluginDirExisted"]:
+            await _stage_and_swap(
+                afc, local_plugin_dir, remote_plugin_dir, manifest["fileManifest"]
+            )
             print(f"Restored {local_plugin_dir} -> {remote_plugin_dir}")
         else:
             if await afc.exists(remote_plugin_dir):
@@ -796,7 +809,9 @@ async def provision_scratch_vault(
         pdir = plugin_dir_for(vault_path, plugin)
         await afc.makedirs(pdir)
         pushed = {
-            name: await afc_put_verified(afc, f"{pdir}/{name}", Path(path).read_bytes())
+            name: await afc_put_verified(
+                afc, f"{pdir}/{name}", await asyncio.to_thread(Path(path).read_bytes)
+            )
             for name, path in files.items()
         }
         plugin_report = {"pluginDir": pdir, "pushed": pushed}
@@ -852,7 +867,7 @@ async def cmd_provision(lockdown: Any, args: argparse.Namespace) -> int:
             vault_name, confirm_real=args.confirm_real_vault, test_vault=args.test_vault
         )
         files = resolve_plugin_files(args) if args.plugin else None
-        data_seed = Path(args.data).expanduser().read_bytes() if args.data else None
+        data_seed = await prov.read_data_seed(args.data)
         provisioned = await provision_scratch_vault(
             afc, vault_name, args.plugin, files, data_seed
         )

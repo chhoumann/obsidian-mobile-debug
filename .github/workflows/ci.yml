@@ -35,6 +35,37 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv run --locked pytest -q
 
+  wheel:
+    name: Installed Android wheel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.11"
+      - run: uv build
+      - name: Smoke test the wheel without extras
+        run: |
+          uv venv "$RUNNER_TEMP/wheel"
+          source "$RUNNER_TEMP/wheel/bin/activate"
+          uv pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          python -I - <<'PY'
+          from importlib.metadata import distributions
+          from obsidian_mobile_debug.probes import load_probe
+
+          installed = sorted(dist.name for dist in distributions())
+          print(installed)
+          assert installed == ["obsidian-mobile-debug", "websockets"]
+          assert load_probe("core_smoke").strip()
+          PY
+          omd --help
+          omd --version
+          omd android --help
+
   # The lockfile pins the newest versions; this proves the declared minimums.
   lowest-direct:
     name: pytest (py3.11, lowest direct dependencies)

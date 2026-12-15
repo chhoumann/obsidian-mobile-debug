@@ -4,7 +4,7 @@ Mirrors the desktop runner's provision step (obsidian-e2e ``provisionVault``): l
 down a minimal ``.obsidian`` skeleton so a disposable vault can be opened, a
 plugin loaded, and a fix verified on-device without touching real user data.
 
-Everything here is pure logic - it computes *what* to write, never *how*. The
+The write plan is pure logic - it computes *what* to write, never *how*. The
 platform module (ios/android) supplies the filesystem: it reports which vault
 files already exist, then applies the write plan through AFC (iOS) or ``adb``
 (Android). That split keeps the skeleton content, path derivation, guard
@@ -19,10 +19,12 @@ partial prior run - matching the desktop runner exactly.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import posixpath
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import NoReturn
 
 # Write guards accept these words. Whole-vault deletion is stricter.
@@ -31,6 +33,12 @@ SAFE_VAULT_TOKENS = ("test", "scratch", "debug", "sandbox")
 # Default scratch-vault name. Contains "scratch", so it always clears the
 # safe-vault guard without --confirm-real-vault.
 DEFAULT_VAULT = "omd-scratch"
+
+
+async def read_data_seed(path: str | None) -> bytes | None:
+    if not path:
+        return None
+    return await asyncio.to_thread(lambda: Path(path).expanduser().read_bytes())
 
 
 def sanitize_vault_segment(value: str) -> str:

@@ -1187,10 +1187,8 @@ def terminate_launched_emulator(
         os.killpg(pid, signal.SIGKILL)
     except ProcessLookupError:
         return
-    try:
+    with contextlib.suppress(ChildProcessError):
         os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
 
 
 def _running_avd(adb: Path, serial: str) -> str | None:
@@ -1379,7 +1377,7 @@ def verify_cdp_runtime(
         while time.monotonic() < deadline:
             try:
                 target, target_url = discover_page_ws(port)
-                first = asyncio.run(ev(port, "1+1", timeout=300))
+                first = asyncio.run(ev(port, "1+1", eval_timeout=300))
                 target_after_first, _url = discover_page_ws(port)
             except (Exception, SystemExit):  # noqa: BLE001
                 _assert_cdp_health(config, adb, app_pid)
@@ -1403,7 +1401,7 @@ def verify_cdp_runtime(
                     _assert_cdp_health(config, adb, app_pid)
                     transitions += 1
                     continue
-                second = asyncio.run(ev(port, "1+1", timeout=300))
+                second = asyncio.run(ev(port, "1+1", eval_timeout=300))
                 target_after_second, _url = discover_page_ws(port)
             except (Exception, SystemExit):  # noqa: BLE001
                 _assert_cdp_health(config, adb, app_pid)
