@@ -53,7 +53,9 @@ class FakePhone:
         if expr == prov.RELOAD_JS:
             return None
         if "location.reload" in expr:  # open_vault_js: select the path and reload
-            self.selected = json.loads(re.search(r'const p = ("[^"]*");', expr).group(1))
+            match = re.search(r'const p = ("[^"]*");', expr)
+            assert match
+            self.selected = json.loads(match.group(1))
             return {"opened": self.selected}
         return {"ok": True}
 

@@ -25,7 +25,7 @@ import contextlib
 import json
 import os
 import posixpath
-import re
+import shlex
 import subprocess
 import sys
 import time
@@ -33,9 +33,8 @@ from datetime import UTC
 from pathlib import Path
 from typing import Any
 
-DEFAULT_PACKAGE = "md.obsidian"
-DEFAULT_CDP_PORT = 9333
-SAFE_VAULT_TOKENS = ("test", "scratch", "debug", "sandbox")
+from .provision import SAFE_VAULT_TOKENS, looks_like_test_vault, validate_segment
+
 # Obsidian defines the `app` global only once a vault is open. Without it the
 # page is either still starting or has settled on onboarding / the vault
 # chooser, which are the only states that prove no vault is open.
@@ -85,15 +84,6 @@ def normalize_android_path(path: str) -> str:
     return normalized
 
 
-def looks_like_test_vault(name: str | None, expected: str | None = None) -> bool:
-    if not name:
-        return False
-    if expected and name == expected:
-        return True
-    lowered = name.lower()
-    return any(token in lowered for token in SAFE_VAULT_TOKENS)
-
-
 def guard_real_vault(vault_name: str, args: argparse.Namespace, operation: str) -> None:
     if getattr(args, "confirm_real_vault", False):
         return
@@ -133,7 +123,7 @@ def discover_socket(package: str) -> tuple[str, int]:
     fall back to constructing the name from ``pidof`` when the socket table is
     unreadable (some devices restrict it).
     """
-    pids = adb_out(["shell", "pidof", package]).split()
+    pids = adb_out(["shell", "pidof", shlex.quote(package)]).split()
     if not pids:
         raise SystemExit(
             f"{package} is not running on the device. Launch Obsidian, then retry.\n"
@@ -143,16 +133,13 @@ def discover_socket(package: str) -> tuple[str, int]:
     # Some devices restrict /proc/net/unix; tolerate a non-zero exit and fall
     # back to the pidof-constructed socket name below instead of aborting.
     unix_table = adb_out(["shell", "cat", "/proc/net/unix"], check=False)
-    sockets = set(re.findall(r"@?(webview_devtools_remote_\d+)", unix_table))
+    sockets = {word.removeprefix("@") for word in unix_table.split()}
     for pid in pids:
         name = f"webview_devtools_remote_{pid}"
         if name in sockets:
             return name, int(pid)
-    if sockets:
-        name = min(sockets)
-        pid_match = re.search(r"_(\d+)$", name)
-        return name, int(pid_match.group(1)) if pid_match else int(pids[0])
-
+    if unix_table:
+        raise SystemExit(f"No WebView socket for {package} (PID {' '.join(pids)}).")
     # /proc/net/unix unreadable: assume the first app pid owns the socket.
     return f"webview_devtools_remote_{pids[0]}", int(pids[0])
 
@@ -200,28 +187,53 @@ def _cdp_connect(ws_url: str) -> Any:
 async def ev(port: int, expr: str, *, timeout: float = 120.0, await_promise: bool = True) -> Any:
     ws_url, _url = discover_page_ws(port)
     async with _cdp_connect(ws_url) as ws:
-        await ws.send(json.dumps({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": expr,
-                "returnByValue": True,
-                "awaitPromise": await_promise,
-                "allowUnsafeEvalBlockedByCSP": True,
-                "userGesture": True,
-            },
-        }))
-        while True:
-            response = json.loads(await asyncio.wait_for(ws.recv(), timeout))
-            if response.get("id") != 1:
-                continue
+        return await _evaluate(ws, expr, timeout, await_promise)
+
+
+async def _evaluate(
+    ws: Any, expr: str, timeout: float, await_promise: bool,
+    events: list[dict[str, Any]] | None = None,
+) -> Any:
+    try:
+        async with asyncio.timeout(timeout):
+            if events is not None:
+                await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
+                await _receive(ws, 1, events)
+            request_id = 1 if events is None else 2
+            await ws.send(json.dumps({
+                "id": request_id,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": expr,
+                    "returnByValue": True,
+                    "awaitPromise": await_promise,
+                    "allowUnsafeEvalBlockedByCSP": True,
+                    "userGesture": True,
+                },
+            }))
+            result = await _receive(ws, request_id, events)
+    except TimeoutError as exc:
+        raise TimeoutError(f"eval timed out after {timeout}s: {expr[:120]}") from exc
+    if "exceptionDetails" in result:
+        exc = result["exceptionDetails"]
+        raise RuntimeError(exc.get("exception", {}).get("description") or json.dumps(exc))
+    return result.get("result", {}).get("value")
+
+
+async def _receive(
+    ws: Any, request_id: int | None, events: list[dict[str, Any]] | None
+) -> dict[str, Any]:
+    """Collect events until a reply arrives, or until the caller's deadline."""
+    while True:
+        response = json.loads(await ws.recv())
+        if events is not None and response.get("method") == "Runtime.consoleAPICalled":
+            events.append(format_cdp_console_event(response.get("params") or {}, _utc_now_iso()))
+        if request_id is not None and response.get("id") == request_id:
             if "error" in response:
                 raise RuntimeError(f"CDP error: {response['error'].get('message')}")
-            result = response.get("result", {})
-            if "exceptionDetails" in result:
-                exc = result["exceptionDetails"]
-                raise RuntimeError(exc.get("exception", {}).get("description") or json.dumps(exc))
-            return result.get("result", {}).get("value")
+            return response.get("result", {})
+        # Buffered frames can complete recv() synchronously. Let the deadline fire.
+        await asyncio.sleep(0)
 
 
 CDP_LEVELS = {"log": "log", "info": "info", "warning": "warning", "error": "error",
@@ -258,18 +270,10 @@ async def capture_console_events(port: int, seconds: float) -> list[dict[str, An
     ws_url, _url = discover_page_ws(port)
     async with _cdp_connect(ws_url) as ws:
         await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + seconds
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                break
-            try:
-                response = json.loads(await asyncio.wait_for(ws.recv(), remaining))
-            except TimeoutError:
-                break
-            if response.get("method") == "Runtime.consoleAPICalled":
-                events.append(format_cdp_console_event(response.get("params") or {}, _utc_now_iso()))
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(seconds):
+                await _receive(ws, 1, events)
+                await _receive(ws, None, events)
     return events
 
 
@@ -288,56 +292,14 @@ async def ev_with_console(
     throws or times out - that failure evidence would otherwise be lost with
     the raised exception.
     """
-    now = _utc_now_iso
     events = events if events is not None else []
     ws_url, _url = discover_page_ws(port)
     async with _cdp_connect(ws_url) as ws:
-        await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
-        await ws.send(json.dumps({
-            "id": 2,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": expr,
-                "returnByValue": True,
-                "awaitPromise": True,
-                "allowUnsafeEvalBlockedByCSP": True,
-                "userGesture": True,
-            },
-        }))
-        value: Any = None
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise TimeoutError(f"eval timed out after {timeout}s: {expr[:120]}")
-            response = json.loads(await asyncio.wait_for(ws.recv(), remaining))
-            if response.get("method") == "Runtime.consoleAPICalled":
-                events.append(format_cdp_console_event(response.get("params") or {}, now()))
-                continue
-            if response.get("id") != 2:
-                continue
-            if "error" in response:
-                raise RuntimeError(f"CDP error: {response['error'].get('message')}")
-            result = response.get("result", {})
-            if "exceptionDetails" in result:
-                exc = result["exceptionDetails"]
-                raise RuntimeError(exc.get("exception", {}).get("description") or json.dumps(exc))
-            value = result.get("result", {}).get("value")
-            break
-
-        # Trailing console output (e.g. async logging right after resolve).
-        drain_deadline = loop.time() + drain_seconds
-        while True:
-            remaining = drain_deadline - loop.time()
-            if remaining <= 0:
-                break
-            try:
-                response = json.loads(await asyncio.wait_for(ws.recv(), remaining))
-            except TimeoutError:
-                break
-            if response.get("method") == "Runtime.consoleAPICalled":
-                events.append(format_cdp_console_event(response.get("params") or {}, now()))
+        value = await _evaluate(ws, expr, timeout, True, events)
+        if drain_seconds:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(drain_seconds):
+                    await _receive(ws, None, events)
     return value, events
 
 
@@ -506,12 +468,13 @@ async def cmd_reload(args: argparse.Namespace) -> int:
         guard_real_vault(vault_name, args, "reload")
         result = await enable_plugin(args.port, args.plugin)
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0
+    return 2 if result.get("ok") is False else 0
 
 
 async def cmd_deploy(args: argparse.Namespace) -> int:
     from .ios import resolve_plugin_files  # same repo-path resolution as iOS
 
+    validate_segment(args.plugin, "Plugin ID")
     files = resolve_plugin_files(args)
     vault_path = normalize_android_path(args.vault_path)
     vault_name = posixpath.basename(vault_path)
@@ -520,10 +483,12 @@ async def cmd_deploy(args: argparse.Namespace) -> int:
     with cdp_forward(args.port, args.bundle):
         state_before = await read_runtime_state(args.port, args.plugin)
         open_name = state_before.get("vaultName")
-        if open_name != vault_name:
+        open_path = state_before.get("vaultBasePath")
+        if (open_name != vault_name or not open_path
+                or canonical_vault_path(open_path) != canonical_vault_path(vault_path)):
             raise SystemExit(
                 "Refusing to deploy: the open Android vault differs from --vault-path.\n"
-                f"--vault-path basename: {vault_name!r}\nOpen Obsidian vault: {open_name!r}\n"
+                f"--vault-path: {vault_path!r}\nOpen Obsidian vault: {open_name!r} ({open_path!r})\n"
                 "Open the target vault in Obsidian Android, then rerun deploy."
             )
 
@@ -539,8 +504,15 @@ async def cmd_deploy(args: argparse.Namespace) -> int:
     return 0 if instantiated else 2
 
 
+def canonical_vault_path(path: str) -> str:
+    """Resolve device aliases such as /sdcard using the device's filesystem."""
+    path = normalize_android_path(path)
+    return normalize_android_path(adb_out(["shell", "realpath", shlex.quote(path)]))
+
+
 def android_vault_dir(root: str, vault_name: str) -> str:
     """Absolute on-device vault path from a parent root and a vault name."""
+    validate_segment(vault_name, "Vault name")
     return normalize_android_path(f"{root}/{vault_name}")
 
 
@@ -550,7 +522,7 @@ def existing_vault_files(vault_path: str) -> set[str]:
     ``find`` exits non-zero when the vault does not exist yet; that is the normal
     first-provision case, so tolerate it and report an empty set.
     """
-    listing = adb_out(["shell", "find", vault_path, "-type", "f"], check=False)
+    listing = adb_out(["shell", "find", shlex.quote(vault_path), "-type", "f"], check=False)
     relpaths: set[str] = set()
     for line in listing.splitlines():
         line = line.strip()
@@ -563,7 +535,7 @@ def write_device_file(device_path: str, content: bytes) -> None:
     """Write bytes to an on-device path, creating parent dirs, via a temp + adb push."""
     import tempfile
 
-    adb_out(["shell", "mkdir", "-p", posixpath.dirname(device_path)])
+    adb_out(["shell", "mkdir", "-p", shlex.quote(posixpath.dirname(device_path))])
     with tempfile.NamedTemporaryFile() as tmp:
         tmp.write(content)
         tmp.flush()
@@ -572,9 +544,9 @@ def write_device_file(device_path: str, content: bytes) -> None:
 
 def push_plugin_files(plugin_dir: str, files: dict[str, str]) -> None:
     """adb-push resolved plugin artifacts into an on-device plugin dir."""
-    adb_out(["shell", "mkdir", "-p", plugin_dir])
-    for path in files.values():
-        run_adb(["push", str(path), f"{plugin_dir}/"])
+    adb_out(["shell", "mkdir", "-p", shlex.quote(plugin_dir)])
+    for name, path in files.items():
+        run_adb(["push", str(path), f"{plugin_dir}/{name}"])
 
 
 async def cmd_provision(args: argparse.Namespace) -> int:
@@ -592,9 +564,9 @@ async def cmd_provision(args: argparse.Namespace) -> int:
             open_name, open_path = await read_open_vault(args.port)
         if prov.android_vault_matches(open_name, open_path, vault_name, vault_path):
             prov.refuse_remove_open_vault(vault_name, open_path)
-        existed = bool(adb_out(["shell", "ls", "-d", vault_path], check=False))
+        existed = bool(adb_out(["shell", "ls", "-d", shlex.quote(vault_path)], check=False))
         if existed:
-            run_adb(["shell", "rm", "-rf", vault_path])
+            run_adb(["shell", "rm", "-rf", shlex.quote(vault_path)])
         print(json.dumps({"action": "remove", "vaultPath": vault_path,
                           "vaultName": vault_name, "vaultNameSource": vault_name_source,
                           "removed": existed}, indent=2))
@@ -658,6 +630,7 @@ async def cmd_logs(args: argparse.Namespace) -> int:
         adb_bin(), "logcat", "-v", "time",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
     )
+    assert process.stdout is not None  # stdout=PIPE
     tokens = ("obsidian", "webview", "chromium", "fatal", "crash")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + args.seconds

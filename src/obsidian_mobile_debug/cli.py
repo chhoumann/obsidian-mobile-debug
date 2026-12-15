@@ -61,7 +61,7 @@ def _add_provision_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--open", action="store_true",
                         help="after provisioning, switch Obsidian into the vault and reload (needs the app running)")
     parser.add_argument("--remove", action="store_true",
-                        help="delete the scratch vault instead of provisioning it (scratch names only; needs the app running, refuses the open vault)")
+                        help="delete a closed vault named omd-scratch or ending in -omd-scratch (requires the app running)")
     parser.add_argument("--confirm-real-vault", action="store_true",
                         help="acknowledge provisioning into a non-scratch-named vault (never unlocks --remove)")
     parser.add_argument("--test-vault", help="whitelist this exact vault name as a safe scratch vault")
@@ -87,7 +87,7 @@ def _add_verify_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--keep-vault", action="store_true",
                         help="stay in the scratch vault afterwards (skip restoring the original)")
     parser.add_argument("--cleanup", action="store_true",
-                        help="remove the scratch vault after restoring the original vault")
+                        help="remove omd-scratch or *-omd-scratch after verifying the original vault was restored")
     parser.add_argument("--confirm-real-vault", action="store_true",
                         help="acknowledge verifying against a non-scratch-named vault")
     parser.add_argument("--test-vault", help="whitelist this exact vault name as a safe scratch vault")

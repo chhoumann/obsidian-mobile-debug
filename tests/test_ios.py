@@ -156,3 +156,24 @@ def test_cmd_provision_remove_refuses_name_match_without_recorded_path(monkeypat
     result = outcome(ios.cmd_provision(object(), args))
     assert IOS_SCRATCH_DIR in phone.dirs
     assert isinstance(result, SystemExit) and "Open another vault" in str(result)
+
+
+def test_slow_inspector_poll_counts_towards_eval_deadline():
+    import asyncio
+
+    class SlowInspector:
+        async def runtime_evaluate(self, expression, return_by_value):
+            if expression.startswith("JSON.stringify"):
+                await asyncio.sleep(0.1)
+                return '{"ok":"42"}'
+
+    with pytest.raises(TimeoutError, match="eval timed out"):
+        asyncio.run(ios.ev(SlowInspector(), "slow()", timeout=0.03))
+
+
+def test_missing_ios_dependency_explains_extra(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", None)
+    with pytest.raises(SystemExit, match="--extra ios"):
+        ios.dispatch(build_parser().parse_args(["ios", "pages"]))

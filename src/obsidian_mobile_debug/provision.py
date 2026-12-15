@@ -20,13 +20,11 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 from dataclasses import dataclass
 from typing import NoReturn
 
-# A vault whose name contains one of these tokens is a disposable test vault.
-# Kept in sync with the same tuple in ios.py / android.py (the deploy/reload
-# guard); provisioning reuses the identical rule so one safe-name definition
-# governs every write path.
+# Write guards accept these words. Whole-vault deletion is stricter.
 SAFE_VAULT_TOKENS = ("test", "scratch", "debug", "sandbox")
 
 # Default scratch-vault name. Contains "scratch", so it always clears the
@@ -41,9 +39,13 @@ def sanitize_vault_segment(value: str) -> str:
     names with spaces or path characters ("My Plugin!", "a/b") stay valid vault
     folder names and derive the same segment on every rerun.
     """
-    import re
-
     return re.sub(r"[^a-z0-9_.-]+", "-", value.lower()).strip("-.")
+
+
+def validate_segment(value: str, label: str) -> None:
+    if (not isinstance(value, str) or not value.strip() or value != value.strip()
+            or value in {".", ".."} or any(c in value for c in "/\\\0\r\n")):
+        raise SystemExit(f"{label} must be a single path segment: {value!r}")
 
 
 def resolve_vault_name(explicit: str | None, plugin_id: str | None) -> tuple[str, str]:
@@ -58,7 +60,10 @@ def resolve_vault_name(explicit: str | None, plugin_id: str | None) -> tuple[str
     so it always stays inside the scratch-name safety guard. A plugin id that
     sanitizes to nothing falls back to the plain default.
     """
-    if explicit:
+    if plugin_id is not None:
+        validate_segment(plugin_id, "Plugin ID")
+    if explicit is not None:
+        validate_segment(explicit, "Vault name")
         return explicit, "explicit"
     if plugin_id:
         segment = sanitize_vault_segment(plugin_id)
@@ -98,12 +103,14 @@ def looks_like_test_vault(name: str | None, expected: str | None = None) -> bool
         return False
     if expected and name == expected:
         return True
-    lowered = name.lower()
-    return any(token in lowered for token in SAFE_VAULT_TOKENS)
+    # Accept both "my-scratch-vault" and "MyScratchVault".
+    words = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+    return bool(set(re.split(r"[\W_]+", words.lower())).intersection(SAFE_VAULT_TOKENS))
 
 
 def guard_provision_vault(vault_name: str, *, confirm_real: bool, test_vault: str | None) -> None:
     """Refuse to provision into a non-test-named vault without --confirm-real-vault."""
+    validate_segment(vault_name, "Vault name")
     if confirm_real or looks_like_test_vault(vault_name, test_vault):
         return
     raise SystemExit(
@@ -115,18 +122,13 @@ def guard_provision_vault(vault_name: str, *, confirm_real: bool, test_vault: st
 
 
 def guard_remove_vault(vault_name: str) -> None:
-    """Refuse to remove anything but a safe-named scratch vault.
-
-    Removal deletes the whole vault directory, so it is scratch-only by design:
-    --confirm-real-vault deliberately does NOT unlock it. A real vault can never
-    be removed by this tool.
-    """
-    if looks_like_test_vault(vault_name):
+    """Only OMD scratch names opt into whole-directory deletion."""
+    validate_segment(vault_name, "Vault name")
+    if vault_name == DEFAULT_VAULT or vault_name.endswith(f"-{DEFAULT_VAULT}"):
         return
     raise SystemExit(
-        f"Refusing to remove vault {vault_name!r}: removal is scratch-only and its name "
-        f"contains none of {SAFE_VAULT_TOKENS}. This guard has no override - rename the "
-        f"vault or delete it by hand if you really mean to."
+        f"Refusing to remove vault {vault_name!r}: removal is scratch-only. "
+        f"Use {DEFAULT_VAULT!r} or a name ending in '-{DEFAULT_VAULT}'."
     )
 
 

@@ -29,10 +29,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import shlex
 import time
 from pathlib import Path
 from typing import Any
+
+from websockets.exceptions import WebSocketException
 
 DEFAULT_PROBES = ["core_smoke"]
 VAULT_SWITCH_TIMEOUT = 90.0
@@ -60,6 +64,19 @@ def emit_summary(summary: dict[str, Any]) -> None:
     print(json.dumps(summary, indent=2, ensure_ascii=False))
 
 
+@contextlib.contextmanager
+def verification_report(summary: dict[str, Any], failures: list[str]):
+    """Emit the completed phases even when restore or cleanup loses the transport."""
+    try:
+        yield
+    except BaseException:
+        summary["error"] = "transport or tool failure - see stderr"
+        raise
+    finally:
+        summarize_assertions(summary, failures)
+        emit_summary(summary)
+
+
 def refuse_cleanup_from_scratch(vault_name: str, current_path: str | None) -> None:
     raise SystemExit(
         f"Refusing --cleanup: Obsidian is already in the scratch vault {vault_name!r} "
@@ -69,15 +86,15 @@ def refuse_cleanup_from_scratch(vault_name: str, current_path: str | None) -> No
     )
 
 
-def skip_cleanup_scratch_open(
+def skip_cleanup_identity_changed(
     summary: dict[str, Any], failures: list[str], current_path: str | None
 ) -> None:
     summary["cleanup"] = {
         "attempted": False,
-        "reason": "Obsidian still has the scratch vault open",
+        "reason": "original vault is no longer selected",
         "currentVaultPath": current_path,
     }
-    failures.append("scratch vault cleanup skipped: Obsidian still has it open")
+    failures.append("scratch vault cleanup skipped: original vault is no longer selected")
 
 
 # ---------- iOS ----------
@@ -194,6 +211,9 @@ async def cmd_verify_ios(lockdown: Any, args: argparse.Namespace) -> int:
     if args.cleanup and args.keep_vault:
         raise SystemExit("--cleanup and --keep-vault contradict each other; pick one.")
 
+    if args.cleanup:
+        prov.guard_remove_vault(vault_name)
+
     summary: dict[str, Any] = {
         "action": "verify",
         "platform": "ios",
@@ -205,7 +225,7 @@ async def cmd_verify_ios(lockdown: Any, args: argparse.Namespace) -> int:
     switched = False
     original_identity: dict[str, Any] | None = None
 
-    with inspector_lock(ios.device_id(lockdown), args.bundle):
+    with verification_report(summary, failures), inspector_lock(ios.device_id(lockdown), args.bundle):
         try:
             # 1. diagnose + derive the scratch vault's openable path up front,
             # so an iCloud/external original vault fails BEFORE any mutation.
@@ -261,20 +281,15 @@ async def cmd_verify_ios(lockdown: Any, args: argparse.Namespace) -> int:
         except BaseException:
             # Transport/tool failure: restore best-effort, print the partial
             # summary, then let the error propagate (exit 1).
-            summary["error"] = "transport or tool failure - see stderr"
             await _ios_restore_and_cleanup(
                 lockdown, args, summary, failures, switched, original_identity, cleanup=False
             )
-            summarize_assertions(summary, failures)
-            emit_summary(summary)
             raise
 
         await _ios_restore_and_cleanup(
             lockdown, args, summary, failures, switched, original_identity, cleanup=args.cleanup
         )
 
-    summarize_assertions(summary, failures)
-    emit_summary(summary)
     return 0 if not failures else 2
 
 
@@ -303,39 +318,43 @@ async def _ios_restore_and_cleanup(
         original_path = (original_identity or {}).get("selectedVaultPath")
         original_name = (original_identity or {}).get("vaultName")
         try:
+            if not original_path or not original_name:
+                raise RuntimeError("Missing original vault identity")
             await _ios_switch_vault(lockdown, args.bundle, original_path)
             restored = await _with_vault_session(
                 lockdown, args.bundle, original_name,
                 lambda _session, identity: _async_value(identity),
             )
+            if restored.get("selectedVaultPath") != original_path:
+                raise RuntimeError("Restored vault path differs from the original")
             summary["restore"] = {"attempted": True, "ok": True, "vaultIdentity": restored}
-        except (SystemExit, TimeoutError, RuntimeError, OSError, ConnectionError) as exc:
+        except (SystemExit, RuntimeError, OSError, WebSocketException) as exc:
             summary["restore"] = {"attempted": True, "ok": False, "error": str(exc)}
             failures.append("original vault was not restored")
-            return  # never delete the scratch vault while Obsidian may be in it
 
     if cleanup:
         vault_name = summary["vault"]["name"]
         prov.guard_remove_vault(vault_name)
-        if switched and not summary.get("restore", {}).get("ok"):
+        if not summary["restore"].get("ok"):
             # Never delete a vault Obsidian may still have open.
             summary["cleanup"] = {"attempted": False, "reason": "restore did not complete"}
+            failures.append("scratch vault cleanup skipped: restore did not complete")
             return
-        # Restore only proves the vault name; check the path Obsidian actually
-        # has selected right before deleting.
+        # Check again immediately before deletion, after reconnecting.
         async with ios.inspector_session_unlocked(lockdown, args.bundle) as (_target, session):
             current = await ios.read_vault_identity(session)
-        if prov.ios_vault_may_be_open(current, vault_name):
-            skip_cleanup_scratch_open(summary, failures, current.get("selectedVaultPath"))
+        if current != original_identity or prov.ios_vault_may_be_open(current, vault_name):
+            skip_cleanup_identity_changed(summary, failures, current.get("selectedVaultPath"))
             return
         vault_path = f"{prov.IOS_DOCUMENTS_ROOT}/{vault_name}"
         afc = await ios.afc_open(lockdown, args.bundle)
         try:
             undeleted = await afc.rm(vault_path, force=True) if await afc.exists(vault_path) else []
             ok = not undeleted
-            summary["cleanup"] = {"attempted": True, "ok": ok, "vaultPath": vault_path}
+            result: dict[str, Any] = {"attempted": True, "ok": ok, "vaultPath": vault_path}
+            summary["cleanup"] = result
             if not ok:
-                summary["cleanup"]["undeleted"] = [str(item) for item in undeleted]
+                result["undeleted"] = [str(item) for item in undeleted]
                 failures.append("scratch vault cleanup incomplete")
         finally:
             await afc.close()
@@ -373,6 +392,9 @@ async def cmd_verify_android(args: argparse.Namespace) -> int:
         raise SystemExit("--cleanup and --keep-vault contradict each other; pick one.")
 
     vault_path = android.android_vault_dir(args.vault_root, vault_name)
+    if args.cleanup:
+        prov.guard_remove_vault(vault_name)
+
     summary: dict[str, Any] = {
         "action": "verify",
         "platform": "android",
@@ -384,7 +406,7 @@ async def cmd_verify_android(args: argparse.Namespace) -> int:
     original_name: str | None = None
     original_path: str | None = None
 
-    with android.cdp_forward(args.port, args.bundle) as pid:
+    with verification_report(summary, failures), android.cdp_forward(args.port, args.bundle) as pid:
         summary["device"] = {"pid": pid, "cdpPort": args.port}
         try:
             # 1. diagnose + remember the original vault for restore.
@@ -468,20 +490,15 @@ async def cmd_verify_android(args: argparse.Namespace) -> int:
                     "console": await android.capture_console_events(args.port, args.logs_seconds),
                 }
         except BaseException:
-            summary["error"] = "transport or tool failure - see stderr"
             await _android_restore_and_cleanup(
                 args, summary, failures, switched, original_name, original_path, cleanup=False
             )
-            summarize_assertions(summary, failures)
-            emit_summary(summary)
             raise
 
         await _android_restore_and_cleanup(
             args, summary, failures, switched, original_name, original_path, cleanup=args.cleanup
         )
 
-    summarize_assertions(summary, failures)
-    emit_summary(summary)
     return 0 if not failures else 2
 
 
@@ -499,38 +516,40 @@ async def _android_restore_and_cleanup(
     elif original_name and not original_path:
         summary["restore"] = {"attempted": False, "reason": "no original vault path recorded"}
         failures.append("original vault was not restored")
-        return
     else:
         try:
             if original_path:
                 await android.ev(args.port, prov.open_vault_js(original_path))
                 restored_name = await android.wait_for_vault(
-                    args.port, original_path.rstrip("/").rsplit("/", 1)[-1]
+                    args.port, original_name
                 )
             else:
                 await android.ev(args.port, prov.CLOSE_VAULT_JS)
                 restored_name = await android.wait_for_vault(args.port, None)
+            restored_path = await android.ev(args.port, prov.CURRENT_SELECTED_VAULT_JS)
+            if (restored_name, restored_path) != (original_name, original_path):
+                raise RuntimeError("Restored vault identity differs from the original")
             summary["restore"] = {"attempted": True, "ok": True, "vaultName": restored_name}
-        except (SystemExit, TimeoutError, RuntimeError, OSError, ConnectionError) as exc:
+        except (SystemExit, RuntimeError, OSError, WebSocketException) as exc:
             summary["restore"] = {"attempted": True, "ok": False, "error": str(exc)}
             failures.append("original vault was not restored")
-            return
 
     if cleanup:
         vault_name = summary["vault"]["name"]
         prov.guard_remove_vault(vault_name)
-        if switched and not summary.get("restore", {}).get("ok"):
+        if not summary["restore"].get("ok"):
             # Never delete a vault Obsidian may still have open.
             summary["cleanup"] = {"attempted": False, "reason": "restore did not complete"}
+            failures.append("scratch vault cleanup skipped: restore did not complete")
             return
         vault_path = summary["vault"]["path"]
-        # Restore only proves the vault name; check the path Obsidian actually
-        # has selected right before deleting.
+        # Check again immediately before deletion, after reconnecting.
         current_name, current_path = await android.read_open_vault(args.port)
-        if prov.android_vault_matches(current_name, current_path, vault_name, vault_path):
-            skip_cleanup_scratch_open(summary, failures, current_path)
+        if ((current_name, current_path) != (original_name, original_path) or
+                prov.android_vault_matches(current_name, current_path, vault_name, vault_path)):
+            skip_cleanup_identity_changed(summary, failures, current_path)
             return
-        android.run_adb(["shell", "rm", "-rf", vault_path])
+        android.run_adb(["shell", "rm", "-rf", shlex.quote(vault_path)])
         summary["cleanup"] = {"attempted": True, "ok": True, "vaultPath": vault_path}
         # Deregister the removed vault (switcher entry + trust flag).
         summary["cleanup"]["forgot"] = await android.ev(

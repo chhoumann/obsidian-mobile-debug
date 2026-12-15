@@ -173,10 +173,9 @@ def test_resolve_vault_name_default_without_plugin():
     assert prov.resolve_vault_name(None, None) == ("omd-scratch", "default")
 
 
-def test_resolve_vault_name_sanitizes_spaces_and_path_chars():
-    name, source = prov.resolve_vault_name(None, "My Plugin!/..\\v2")
-    assert source == "derived"
-    assert name == "my-plugin-..-v2-omd-scratch"
+def test_sanitize_vault_segment_handles_spaces_and_path_chars():
+    name = prov.sanitize_vault_segment("My Plugin!/..\\v2")
+    assert name == "my-plugin-..-v2"
     assert "/" not in name and "\\" not in name and " " not in name
 
 
@@ -190,7 +189,7 @@ def test_resolve_vault_name_unsanitizable_plugin_falls_back_to_default():
 
 
 def test_derived_names_always_pass_the_scratch_guard():
-    for plugin in ("quickadd", "My Plugin", "a/b", "UPPER_case.v2"):
+    for plugin in ("quickadd", "My Plugin", "a-b", "UPPER_case.v2"):
         name, _ = prov.resolve_vault_name(None, plugin)
         prov.guard_provision_vault(name, confirm_real=False, test_vault=None)  # no raise
         prov.guard_remove_vault(name)  # no raise
@@ -328,3 +327,25 @@ def test_afc_vault_corresponds_requires_documents_parent():
 
 def test_afc_vault_corresponds_trailing_slash_tolerated():
     assert prov.afc_vault_corresponds(APP_PATH + "/", "omd-scratch") is True
+
+
+@pytest.mark.parametrize("name", ["Latest", "Contest", "debugging", "sandboxed"])
+def test_substrings_cannot_unlock_writes(name):
+    from obsidian_mobile_debug import android, ios
+
+    for module in (prov, android, ios):
+        assert not module.looks_like_test_vault(name), f"{name} unlocked {module.__name__}"
+
+
+@pytest.mark.parametrize("name", ["Latest", "test", "my-debug", "scratch-notes", "../omd-scratch", "a/omd-scratch"])
+def test_deletion_requires_omd_scratch_identity(name):
+    with pytest.raises(SystemExit):
+        prov.guard_remove_vault(name)
+
+
+@pytest.mark.parametrize("bad", ["", ".", "..", "../test", "a/b", "a\\b", "test\x00bad"])
+def test_vault_and_plugin_are_single_path_segments(bad):
+    with pytest.raises(SystemExit):
+        prov.resolve_vault_name(bad, "plugin")
+    with pytest.raises(SystemExit):
+        prov.resolve_vault_name("omd-scratch", bad)

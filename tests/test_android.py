@@ -332,3 +332,62 @@ def test_wait_for_vault_retries_a_websocket_closed_by_the_reload(monkeypatch):
     monkeypatch.setattr(android, "ev", ev)
     monkeypatch.setattr(android, "RECONNECT_POLL_SECONDS", 0)
     assert asyncio.run(android.wait_for_vault(9333, "omd-scratch")) == "omd-scratch"
+
+
+@pytest.mark.parametrize("socket", ["456", "1234", "123_extra"])
+def test_discovery_refuses_unrelated_socket(monkeypatch, socket):
+    _stub_adb_out(monkeypatch, pidof="123", unix_table=f"0000: @webview_devtools_remote_{socket}")
+    with pytest.raises(SystemExit, match="123"):
+        android.discover_socket("md.obsidian")
+
+
+@pytest.mark.parametrize("base", ["/other/omd-scratch", None, "/storage/emulated/0/omd-scratch"])
+def test_deploy_requires_same_canonical_path_and_pushes_named_files(base, monkeypatch, tmp_path):
+    target = "/sdcard/omd-scratch"
+    import contextlib
+    monkeypatch.setattr(android, "cdp_forward", lambda *_args: contextlib.nullcontext())
+    async def enable(*_args):
+        return {"ok": True}
+    monkeypatch.setattr(android, "enable_plugin", enable)
+    adb = _FakeAdb()
+
+    async def runtime(*_args):
+        return {"vaultName": "omd-scratch", "vaultBasePath": base, "plugin": {"instantiated": True}}
+
+    def shell(args, **kwargs):
+        if args[:2] == ["shell", "realpath"]:
+            return args[-1].replace("/sdcard/", "/storage/emulated/0/")
+        return adb.adb_out(args, **kwargs)
+
+    monkeypatch.setattr(android, "read_runtime_state", runtime)
+    monkeypatch.setattr(android, "adb_out", shell)
+    monkeypatch.setattr(android, "run_adb", adb.run_adb)
+    js, manifest = tmp_path / "bundle.js", tmp_path / "metadata.json"
+    js.write_text("// plugin")
+    manifest.write_text("{}")
+    args = build_parser().parse_args(["android", "deploy", "--plugin", "demo", "--vault-path", target,
+        "--main", str(js), "--manifest", str(manifest)])
+    result = outcome(android.cmd_deploy(args))
+    if base != "/storage/emulated/0/omd-scratch":
+        assert not adb.pushes, "deploy wrote into a different or unverified vault"
+        assert isinstance(result, SystemExit)
+    else:
+        directory = f"{target}/.obsidian/plugins/demo"
+        assert adb.pushes == [(str(js), f"{directory}/main.js"), (str(manifest), f"{directory}/manifest.json")]
+        assert result == 0
+
+
+def test_adb_shell_quotes_paths_with_spaces(monkeypatch):
+    adb = _FakeAdb()
+    monkeypatch.setattr(android, "adb_out", adb.adb_out)
+    android.push_plugin_files("/sdcard/My Vault/plugin", {})
+    assert adb.shell_calls == [["shell", "mkdir", "-p", "'/sdcard/My Vault/plugin'"]]
+
+
+def test_buffered_events_cannot_starve_eval_timeout(monkeypatch):
+    # A websocket with queued frames can complete recv() without yielding.
+    socket = _FakeSocket([{"method": "event"}] * 5 + [{"id": 1, "result": {}}])
+    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
+    with pytest.raises(TimeoutError):
+        asyncio.run(android.ev(9333, "pending()", timeout=0))
