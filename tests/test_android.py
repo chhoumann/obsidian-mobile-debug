@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import contextlib
 import json
 
 import pytest
@@ -426,8 +427,6 @@ def test_deploy_requires_same_canonical_path_and_pushes_named_files(
     base, monkeypatch, tmp_path
 ):
     target = "/sdcard/omd-scratch"
-    import contextlib
-
     monkeypatch.setattr(android, "cdp_forward", lambda *_args: contextlib.nullcontext())
 
     async def enable(*_args):
@@ -495,3 +494,52 @@ def test_buffered_events_cannot_starve_eval_timeout(monkeypatch):
     monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
     with pytest.raises(TimeoutError):
         asyncio.run(android.ev(9333, "pending()", timeout=0))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_reload_rejects_uninstantiated_plugin(monkeypatch, capsys, enabled):
+    async def ev(_port, expr, **kwargs):
+        if expr == android.VAULT_STATE_JS:
+            return {"settled": True, "name": SCRATCH}
+        # Obsidian can resolve enablePluginAndSave without loading the plugin.
+        return {"enabled": enabled, "instantiated": False, "version": None}
+
+    monkeypatch.setattr(android, "cdp_forward", lambda *_args: contextlib.nullcontext())
+    monkeypatch.setattr(android, "ev", ev)
+    args = build_parser().parse_args(["android", "reload", "--plugin", "missing"])
+    result = asyncio.run(android.cmd_reload(args))
+    assert result == 2, "reload succeeded without a plugin instance"
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+def test_logs_json_streams_only_matching_logcat_records(monkeypatch, tmp_path, capsys):
+    adb = tmp_path / "adb"
+    line = '12-15 22:48:57.877 I/Obsidian( 5032): "loaded"'
+    adb.write_text(
+        "#!/bin/sh\n"
+        'if [ "$2" = "-v" ]; then\n'
+        f"  echo '{line}'\n"
+        "  echo 'unrelated'\n"
+        "fi\n"
+    )
+    adb.chmod(0o755)
+    monkeypatch.setenv("ADB", str(adb))
+    args = build_parser().parse_args(["android", "logs", "--json"])
+    assert asyncio.run(android.cmd_logs(args)) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1, "logs --json mixed a plain-text banner into the stream"
+    assert json.loads(lines[0]) == {"event": "logcat", "line": line}
+
+
+def test_eval_timeout_reports_one_cli_error(monkeypatch, capsys):
+    socket = _FakeSocket([{"method": "event"}, {"id": 1, "result": {}}])
+    monkeypatch.setattr(android, "cdp_forward", lambda *_args: contextlib.nullcontext())
+    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
+    args = build_parser().parse_args(["android", "eval", "--timeout", "0", "pending()"])
+    try:
+        result = asyncio.run(android.cmd_eval(args))
+    except TimeoutError:
+        pytest.fail("eval timeout escaped the CLI as a traceback")
+    assert result == 1
+    assert capsys.readouterr() == ("", "eval timed out after 0.0s: pending()\n")

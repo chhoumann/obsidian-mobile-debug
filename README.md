@@ -215,8 +215,8 @@ WebView app. Android commands take `--port` (default `9333`) for the CDP forward
 | `deploy --plugin <id> --repo <path> --vault-path <abs>` | `adb push` the build to `<vault-path>/.obsidian/plugins/<id>`, then reload. |
 | `provision [--plugin <id> --repo <path>] [--open] [--remove]` | Create a scratch vault with an `.obsidian` skeleton (optionally deploy a plugin), open it, or tear it down. See [Provision](#provisioning-a-scratch-vault). |
 | `verify --plugin <id> --repo <path> [--probe <file\|name>]...` | The complete verification loop in one command. See [Verify](#the-verify-loop). |
-| `reload --plugin <id>` | `setEnable(true)` then disable -> enable the plugin. |
-| `logs [--seconds N]` | Stream logcat lines matching Obsidian/WebView/crash. |
+| `reload --plugin <id>` | Run `setEnable(true)`, then disable and re-enable the plugin. Exits 2 if the plugin is disabled or has no instance. |
+| `logs [--seconds N] [--json]` | Stream logcat lines matching Obsidian, WebView, Chromium, fatal or crash. With `--json`, emit one `{"event":"logcat","line":"..."}` object per line. |
 
 `deploy` derives the build files from `--repo` (`main.js` at the repo root or
 `build/main.js`; `manifest.json`; optional `styles.css`); override any with

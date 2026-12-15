@@ -466,7 +466,7 @@ def grant_all_files_access(package: str) -> str:
 async def enable_plugin(port: int, plugin: str) -> dict[str, Any]:
     # setEnable(true) first: Restricted Mode adds the id to the list but will not
     # instantiate the plugin until community plugins are enabled.
-    return await ev(
+    result = await ev(
         port,
         f"""(async () => {{
         const id = {js(plugin)};
@@ -478,14 +478,16 @@ async def enable_plugin(port: int, plugin: str) -> dict[str, Any]:
                 ? app.plugins.enablePluginAndSave(id)
                 : app.plugins.enablePlugin(id));
             return {{
-                ok: true,
                 enabled: Array.from(app.plugins.enabledPlugins ?? []).includes(id),
                 instantiated: Boolean(app.plugins.plugins[id]),
                 version: app.plugins.plugins[id]?.manifest?.version ?? null,
             }};
-        }} catch (e) {{ return {{ok: false, error: String((e && e.stack) || e)}}; }}
+        }} catch (e) {{ return {{error: String((e && e.stack) || e)}}; }}
     }})()""",
     )
+    # Obsidian can resolve enablePluginAndSave even for a missing plugin.
+    result["ok"] = bool(result.get("enabled") and result.get("instantiated"))
+    return result
 
 
 # ---------- commands ----------
@@ -513,9 +515,13 @@ async def cmd_eval(args: argparse.Namespace) -> int:
             )
 
     with cdp_forward(args.port, args.bundle):
-        result = await ev(
-            args.port, expr, timeout=args.timeout, await_promise=not args.no_await
-        )
+        try:
+            result = await ev(
+                args.port, expr, timeout=args.timeout, await_promise=not args.no_await
+            )
+        except TimeoutError as exc:
+            print(exc, file=sys.stderr)
+            return 1
     print(json.dumps(result, indent=2, ensure_ascii=False))
     if isinstance(result, dict) and result.get("ok") is False:
         return 2
@@ -721,9 +727,10 @@ def resolve_plugin_files_for_provision(
 
 async def cmd_logs(args: argparse.Namespace) -> int:
     run_adb(["logcat", "-c"], check=False)
-    print(
-        f"-- streaming Android logcat (Obsidian/WebView/crash lines) for {args.seconds}s --"
-    )
+    if not args.json:
+        print(
+            f"-- streaming Android logcat (Obsidian/WebView/crash lines) for {args.seconds}s --"
+        )
     process = await asyncio.create_subprocess_exec(
         adb_bin(),
         "logcat",
@@ -744,9 +751,13 @@ async def cmd_logs(args: argparse.Namespace) -> int:
                 break
             if not raw:
                 break
-            line = raw.decode(errors="replace")
+            line = raw.decode(errors="replace").rstrip("\r\n")
             if any(token in line.lower() for token in tokens):
-                print(line, end="")
+                if args.json:
+                    line = json.dumps(
+                        {"event": "logcat", "line": line}, ensure_ascii=False
+                    )
+                print(line, flush=True)
     finally:
         if process.returncode is None:
             process.terminate()
