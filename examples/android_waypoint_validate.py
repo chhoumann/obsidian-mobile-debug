@@ -22,6 +22,7 @@ Run it across the matrix to show the modify-storm collapse and the crash vanish:
 The episode is whatever PodNotes currently has loaded; set it beforehand (e.g. via
 podnotes_ios.py / android_cdp.py) so re-runs hit the same file.
 """
+
 import argparse
 import asyncio
 import contextlib
@@ -53,7 +54,14 @@ def is_partial(path: str) -> bool:
 
 
 def is_media(path: str) -> bool:
-    return path.rsplit(".", 1)[-1].lower() in {"mp3", "m4a", "webm", "mp4", "ogv", "ogg"}
+    return path.rsplit(".", 1)[-1].lower() in {
+        "mp3",
+        "m4a",
+        "webm",
+        "mp4",
+        "ogv",
+        "ogg",
+    }
 
 
 async def main():
@@ -72,9 +80,21 @@ async def main():
         nonlocal _id
         _id += 1
         mid = _id
-        await ws.send(json.dumps({"id": mid, "method": "Runtime.evaluate", "params": {
-            "expression": expr, "returnByValue": True, "awaitPromise": await_promise,
-            "allowUnsafeEvalBlockedByCSP": True, "userGesture": True}}))
+        await ws.send(
+            json.dumps(
+                {
+                    "id": mid,
+                    "method": "Runtime.evaluate",
+                    "params": {
+                        "expression": expr,
+                        "returnByValue": True,
+                        "awaitPromise": await_promise,
+                        "allowUnsafeEvalBlockedByCSP": True,
+                        "userGesture": True,
+                    },
+                }
+            )
+        )
         while True:
             r = json.loads(await asyncio.wait_for(ws.recv(), timeout))
             if r.get("id") == mid:
@@ -89,8 +109,9 @@ async def main():
 
     if not args.no_reset:
         reset = (
-            "(async()=>{" + WALK +
-            f"const a=app.vault.adapter;const fs=await walk({json.dumps(args.folder)});"
+            "(async()=>{"
+            + WALK
+            + f"const a=app.vault.adapter;const fs=await walk({json.dumps(args.folder)});"
             "let n=0;for(const f of fs){try{await a.remove(f);n++;}catch(e){}}"
             "try{const p=app.plugins.plugins.podnotes;p.settings.downloadedEpisodes={};"
             "await p.saveSettings();}catch(e){}return n})()"
@@ -113,14 +134,17 @@ async def main():
     )
     await ev(probe)
 
-    await ev("(()=>{app.commands.executeCommandById('podnotes:download-playing-episode');return 1})()",
-             await_promise=False)
+    await ev(
+        "(()=>{app.commands.executeCommandById('podnotes:download-playing-episode');return 1})()",
+        await_promise=False,
+    )
     t0 = time.monotonic()
     peak = 0
 
     poll = (
-        "(async()=>{" + WALK +
-        f"const fs=await walk({json.dumps(args.folder)});const a=app.vault.adapter;"
+        "(async()=>{"
+        + WALK
+        + f"const fs=await walk({json.dumps(args.folder)});const a=app.vault.adapter;"
         "let big=0,bigP='';const parts=[];for(const f of fs){"
         "const nm=f.replace(/^.*\\//,'');"
         "if(nm.startsWith('.')&&nm.endsWith('.podnotes-partial')){parts.push(f);continue;}"
@@ -138,17 +162,27 @@ async def main():
         try:
             info = json.loads(await asyncio.wait_for(ev(poll), timeout=15))
         except Exception as e:  # noqa: BLE001 - any failure here == app went unreachable
-            result.update(crashed=True, detail=type(e).__name__,
-                          seconds=round(time.monotonic() - t0, 1))
+            result.update(
+                crashed=True,
+                detail=type(e).__name__,
+                seconds=round(time.monotonic() - t0, 1),
+            )
             break
         peak = max(peak, info["used"])
         note = info.get("notice", "")
         secs = round(time.monotonic() - t0, 1)
-        print(f"  +{secs:5.1f}s heap={info['used']:4d}MB disk={info['big']/1e6:6.1f}MB "
-              f"parts={len(info['parts'])} notice={note[-60:]!r}")
+        print(
+            f"  +{secs:5.1f}s heap={info['used']:4d}MB disk={info['big'] / 1e6:6.1f}MB "
+            f"parts={len(info['parts'])} notice={note[-60:]!r}"
+        )
         if "Success" in note:
-            result.update(seconds=secs, finalBytes=info["big"], finalPath=info["bigP"],
-                          partialsLeft=info["parts"], peakHeapMB=peak)
+            result.update(
+                seconds=secs,
+                finalBytes=info["big"],
+                finalPath=info["bigP"],
+                partialsLeft=info["parts"],
+                peakHeapMB=peak,
+            )
             break
         if "fail" in note.lower():
             result.update(failed=True, notice=note, seconds=secs, peakHeapMB=peak)
@@ -179,8 +213,10 @@ async def main():
     # Best-effort: detach the probe so a later run starts clean (skip if crashed).
     if not result.get("crashed"):
         with contextlib.suppress(Exception):
-            await ev("(()=>{if(window.__wp&&window.__wp.refs){for(const r of window.__wp.refs)"
-                     "app.vault.offref(r);window.__wp=null;}return 1})()")
+            await ev(
+                "(()=>{if(window.__wp&&window.__wp.refs){for(const r of window.__wp.refs)"
+                "app.vault.offref(r);window.__wp=null;}return 1})()"
+            )
 
     print("RESULT " + json.dumps(result))
 

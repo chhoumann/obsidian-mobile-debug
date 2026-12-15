@@ -14,6 +14,7 @@ parsing and ``--help`` work without a device connected or the transport
 installed. Broad ``except`` blocks that re-raise ``SystemExit`` with a concrete
 next step are intentional: device errors are opaque and the hint is the value.
 """
+
 from __future__ import annotations
 
 import argparse
@@ -30,16 +31,14 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
+
+from .provision import SAFE_VAULT_TOKENS, looks_like_test_vault, validate_segment
 
 DEFAULT_BUNDLE = "md.obsidian"
 RESULT_TOKEN = "__omd_r"
 SOURCE_TOKEN = "__omd_src"
 EVAL_CHUNK_SIZE = 768
-INSPECTOR_CALL_TIMEOUT = 15.0
-
-# A vault whose name contains one of these tokens is treated as a disposable
-# test vault; deploy/reload against anything else needs --confirm-real-vault.
-SAFE_VAULT_TOKENS = ("test", "scratch", "debug", "sandbox")
 
 
 # ---------- pure helpers (no device, safe to import/unit-test) ----------
@@ -57,25 +56,26 @@ def safe_segment(value: str) -> str:
 
 def backup_root() -> Path:
     return Path(
-        os.environ.get("OMD_BACKUP_DIR", Path.home() / ".obsidian-mobile-debug" / "backups")
+        os.environ.get(
+            "OMD_BACKUP_DIR", Path.home() / ".obsidian-mobile-debug" / "backups"
+        )
     ).expanduser()
 
 
 def backup_dir_for(device_id: str, vault_name: str, plugin: str, stamp: str) -> Path:
-    return backup_root() / safe_segment(device_id) / safe_segment(vault_name) / safe_segment(plugin) / stamp
-
-
-def looks_like_test_vault(name: str | None, expected: str | None = None) -> bool:
-    if not name:
-        return False
-    if expected and name == expected:
-        return True
-    lowered = name.lower()
-    return any(token in lowered for token in SAFE_VAULT_TOKENS)
+    return (
+        backup_root()
+        / safe_segment(device_id)
+        / safe_segment(vault_name)
+        / safe_segment(plugin)
+        / stamp
+    )
 
 
 def guard_real_vault(
-    vault_name: str, args: argparse.Namespace, operation: str,
+    vault_name: str,
+    args: argparse.Namespace,
+    operation: str,
     identity: dict[str, Any] | None = None,
 ) -> None:
     if getattr(args, "confirm_real_vault", False):
@@ -108,7 +108,9 @@ def resolve_plugin_files(args: argparse.Namespace) -> dict[str, str]:
         raise SystemExit("deploy needs --repo or explicit --main/--manifest")
 
     manifest = args.manifest or (
-        os.path.join(os.path.expanduser(args.repo), "manifest.json") if args.repo else None
+        os.path.join(os.path.expanduser(args.repo), "manifest.json")
+        if args.repo
+        else None
     )
     if not manifest:
         raise SystemExit("deploy needs --manifest (or --repo)")
@@ -128,10 +130,15 @@ def resolve_plugin_files(args: argparse.Namespace) -> dict[str, str]:
 def collect_local_file_manifest(local_dir: Path) -> dict[str, dict[str, Any]]:
     files: dict[str, dict[str, Any]] = {}
     for path in sorted(local_dir.rglob("*")):
+        if path.is_symlink():
+            raise SystemExit(f"Unexpected symlink in backup: {path}")
         if not path.is_file():
             continue
         data = path.read_bytes()
-        files[path.relative_to(local_dir).as_posix()] = {"bytes": len(data), "sha256": sha256(data)}
+        files[path.relative_to(local_dir).as_posix()] = {
+            "bytes": len(data),
+            "sha256": sha256(data),
+        }
     return files
 
 
@@ -141,8 +148,7 @@ async def _create_lockdown() -> Any:
         from pymobiledevice3.lockdown import create_using_usbmux
     except ImportError as exc:
         raise SystemExit(
-            "pymobiledevice3 is not installed. Run omd from a checkout with its "
-            "locked dependencies: `uv sync --locked`, then `uv run --locked omd ...`."
+            "iOS commands require pymobiledevice3. Run `uv run --locked --extra ios omd ios ...`."
         ) from exc
     try:
         return await create_using_usbmux()
@@ -155,7 +161,9 @@ async def _create_lockdown() -> Any:
 
 def device_id(lockdown: Any) -> str:
     return str(
-        getattr(lockdown, "udid", None) or getattr(lockdown, "identifier", None) or "usb-device"
+        getattr(lockdown, "udid", None)
+        or getattr(lockdown, "identifier", None)
+        or "usb-device"
     )
 
 
@@ -229,17 +237,6 @@ async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
 
 
 # ---------- robust async-aware eval (base64 chunk + stash-and-poll) ----------
-async def _runtime_evaluate(session: Any, expression: str, timeout: float = INSPECTOR_CALL_TIMEOUT) -> Any:
-    try:
-        return await asyncio.wait_for(
-            session.runtime_evaluate(expression, return_by_value=True), timeout=timeout
-        )
-    except TimeoutError as exc:
-        raise TimeoutError(
-            f"Web Inspector Runtime.evaluate timed out after {timeout}s: {expression[:120]}"
-        ) from exc
-
-
 async def ev(session: Any, expr: str, timeout: float = 30.0) -> Any:
     """Evaluate JS against the page, awaiting promises and surviving WebKit quirks.
 
@@ -249,11 +246,22 @@ async def ev(session: Any, expr: str, timeout: float = 30.0) -> Any:
     stashed on ``window.__omd_r`` and polled. This handles both bare expressions
     and multi-statement probe files (they are wrapped in ``return await (...)``).
     """
+    try:
+        async with asyncio.timeout(timeout):
+            return await _evaluate(session, expr)
+    except TimeoutError as exc:
+        raise TimeoutError(f"eval timed out after {timeout}s: {expr[:120]}") from exc
+
+
+async def _evaluate(session: Any, expr: str) -> Any:
+    async def evaluate(expression: str) -> Any:
+        return await session.runtime_evaluate(expression, return_by_value=True)
+
     encoded = base64.b64encode(expr.encode("utf-8")).decode("ascii")
-    await _runtime_evaluate(session, f"window.{SOURCE_TOKEN}='';0")
+    await evaluate(f"window.{SOURCE_TOKEN}='';0")
     for index in range(0, len(encoded), EVAL_CHUNK_SIZE):
-        chunk = encoded[index:index + EVAL_CHUNK_SIZE]
-        await _runtime_evaluate(session, f"window.{SOURCE_TOKEN}+={js(chunk)};0")
+        chunk = encoded[index : index + EVAL_CHUNK_SIZE]
+        await evaluate(f"window.{SOURCE_TOKEN}+={js(chunk)};0")
 
     kickoff = (
         f"(()=>{{const __bytes=Uint8Array.from(atob(window.{SOURCE_TOKEN}),c=>c.charCodeAt(0));"
@@ -264,12 +272,13 @@ async def ev(session: Any, expr: str, timeout: float = 30.0) -> Any:
         f"window.{RESULT_TOKEN}={{ok:JSON.stringify(await __runner())}}}}"
         f"catch(e){{window.{RESULT_TOKEN}={{err:__fmt(e)}}}}}})();return 0}})()"
     )
-    await _runtime_evaluate(session, kickoff)
+    await evaluate(kickoff)
 
-    waited = 0.0
-    poll = f"JSON.stringify(window.{RESULT_TOKEN}===undefined?null:window.{RESULT_TOKEN})"
-    while waited < timeout:
-        result = await _runtime_evaluate(session, poll)
+    poll = (
+        f"JSON.stringify(window.{RESULT_TOKEN}===undefined?null:window.{RESULT_TOKEN})"
+    )
+    while True:
+        result = await evaluate(poll)
         if result and result != "null":
             obj = json.loads(result)
             if "err" in obj:
@@ -282,8 +291,6 @@ async def ev(session: Any, expr: str, timeout: float = 30.0) -> Any:
             except (TypeError, json.JSONDecodeError):
                 return value
         await asyncio.sleep(0.1)
-        waited += 0.1
-    raise TimeoutError(f"eval timed out after {timeout}s: {expr[:120]}")
 
 
 # ---------- runtime state / plugin lifecycle ----------
@@ -295,15 +302,24 @@ async def read_vault_identity(session: Any) -> dict[str, Any]:
     """
     from . import provision as prov
 
-    raw = await ev(session, f"""(() => ({{
+    raw = (
+        await ev(
+            session,
+            f"""(() => ({{
         name: app.vault?.getName?.() ?? null,
         path: {prov.CURRENT_SELECTED_VAULT_JS},
-    }}))()""") or {}
+    }}))()""",
+        )
+        or {}
+    )
     return prov.vault_identity(raw.get("name"), raw.get("path"))
 
 
 async def read_runtime_state(session: Any, plugin: str | None) -> dict[str, Any]:
-    plugin_expr = "null" if not plugin else f"""(() => {{
+    plugin_expr = (
+        "null"
+        if not plugin
+        else f"""(() => {{
         const id = {js(plugin)};
         const p = app.plugins.plugins[id];
         return {{
@@ -314,7 +330,10 @@ async def read_runtime_state(session: Any, plugin: str | None) -> dict[str, Any]
             loadedVersion: p?.manifest?.version ?? null,
         }};
     }})()"""
-    return await ev(session, f"""(() => ({{
+    )
+    return await ev(
+        session,
+        f"""(() => ({{
         vaultName: app.vault?.getName?.() ?? null,
         configDir: app.vault?.configDir ?? null,
         platform: app.isMobile ? "mobile" : "desktop",
@@ -322,13 +341,16 @@ async def read_runtime_state(session: Any, plugin: str | None) -> dict[str, Any]
         installedPluginCount: Object.keys(app.plugins?.plugins ?? {{}}).length,
         enabledPluginCount: Array.from(app.plugins?.enabledPlugins ?? []).length,
         plugin: {plugin_expr},
-    }}))()""")
+    }}))()""",
+    )
 
 
 async def enable_plugin(session: Any, plugin: str) -> dict[str, Any]:
     # setEnable(true) first (as on Android): Restricted Mode would record the
     # id but never instantiate the plugin until community plugins are enabled.
-    return await ev(session, f"""(async () => {{
+    return await ev(
+        session,
+        f"""(async () => {{
         const id = {js(plugin)};
         try {{
             if (app.plugins.setEnable) await app.plugins.setEnable(true);
@@ -344,7 +366,8 @@ async def enable_plugin(session: Any, plugin: str) -> dict[str, Any]:
                 version: app.plugins.plugins[id]?.manifest?.version ?? null,
             }};
         }} catch (e) {{ return {{ok: false, error: String((e && e.stack) || e)}}; }}
-    }})()""")
+    }})()""",
+    )
 
 
 # ---------- AFC (house_arrest documents container) ----------
@@ -373,11 +396,14 @@ async def afc_find_vault(afc: Any, prefer: str | None) -> tuple[str, list[str]]:
     if len(candidates) == 1:
         return f"/Documents/{candidates[0]}", candidates
     if not candidates:
-        raise SystemExit("No Obsidian vault (.obsidian) found under the app's Documents container.")
+        raise SystemExit(
+            "No Obsidian vault (.obsidian) found under the app's Documents container."
+        )
     raise SystemExit(f"Multiple vaults found; pass --vault one of: {candidates}")
 
 
 def plugin_dir_for(vault_path: str, plugin: str) -> str:
+    validate_segment(plugin, "Plugin ID")
     return f"{vault_path}/.obsidian/plugins/{plugin}"
 
 
@@ -393,7 +419,9 @@ async def afc_put_verified(afc: Any, remote_path: str, data: bytes) -> dict[str,
     }
 
 
-async def collect_remote_file_manifest(afc: Any, remote_dir: str) -> dict[str, dict[str, Any]]:
+async def collect_remote_file_manifest(
+    afc: Any, remote_dir: str
+) -> dict[str, dict[str, Any]]:
     files: dict[str, dict[str, Any]] = {}
     async for dirpath, _dirnames, filenames in afc.walk(remote_dir):
         for filename in filenames:
@@ -405,7 +433,12 @@ async def collect_remote_file_manifest(afc: Any, remote_dir: str) -> dict[str, d
 
 
 async def backup_existing_plugin(
-    afc: Any, remote_plugin_dir: str, dev_id: str, vault_name: str, plugin: str, state: Any
+    afc: Any,
+    remote_plugin_dir: str,
+    dev_id: str,
+    vault_name: str,
+    plugin: str,
+    state: Any,
 ) -> Path:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     target = backup_dir_for(dev_id, vault_name, plugin, stamp)
@@ -433,7 +466,9 @@ async def backup_existing_plugin(
         "stateBeforeDeploy": state,
         "note": "Created by obsidian-mobile-debug (omd) before writing to an Obsidian iOS vault.",
     }
-    (target / "backup-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (target / "backup-manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
     return target
 
 
@@ -465,7 +500,11 @@ async def cmd_pages(lockdown: Any, args: argparse.Namespace) -> int:
             async with inspector:
                 pages = await inspector.get_open_application_pages(timeout=3)
                 if args.json:
-                    print(json.dumps([str(page) for page in pages], indent=2, ensure_ascii=False))
+                    print(
+                        json.dumps(
+                            [str(page) for page in pages], indent=2, ensure_ascii=False
+                        )
+                    )
                 else:
                     for page in pages:
                         print(page)
@@ -482,7 +521,9 @@ async def cmd_eval(lockdown: Any, args: argparse.Namespace) -> int:
         if not sys.stdin.isatty():
             expr = sys.stdin.read()
         else:
-            raise SystemExit("Provide a JS expression, --probe <file|name>, or JavaScript on stdin.")
+            raise SystemExit(
+                "Provide a JS expression, --probe <file|name>, or JavaScript on stdin."
+            )
 
     async with inspector_session(lockdown, args.bundle) as (_target, session):
         result = await ev(session, expr, timeout=args.timeout)
@@ -528,7 +569,9 @@ async def cmd_diagnose(lockdown: Any, args: argparse.Namespace) -> int:
                 ),
                 "pluginDir": pdir,
                 "pluginDirExists": await afc.exists(pdir),
-                "pluginFiles": await afc.listdir(pdir) if await afc.exists(pdir) else [],
+                "pluginFiles": await afc.listdir(pdir)
+                if await afc.exists(pdir)
+                else [],
             }
         finally:
             await afc.close()
@@ -543,7 +586,7 @@ async def cmd_reload(lockdown: Any, args: argparse.Namespace) -> int:
         result = await enable_plugin(session, args.plugin)
     result["vaultIdentity"] = identity
     print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0
+    return 2 if result.get("ok") is False else 0
 
 
 async def cmd_deploy(lockdown: Any, args: argparse.Namespace) -> int:
@@ -565,7 +608,9 @@ async def cmd_deploy(lockdown: Any, args: argparse.Namespace) -> int:
             # vault would pass it while AFC writes to the app-container twin
             # Obsidian is not running. Require the open vault to be the
             # app-container vault this AFC path actually backs.
-            if not prov.afc_vault_corresponds(identity.get("selectedVaultPath"), vault_name):
+            if not prov.afc_vault_corresponds(
+                identity.get("selectedVaultPath"), vault_name
+            ):
                 raise SystemExit(
                     "Refusing to deploy: the AFC target vault is not the vault open in Obsidian.\n"
                     f"AFC target vault: {vault_name!r} (app-container, {vault_path})\n"
@@ -579,7 +624,9 @@ async def cmd_deploy(lockdown: Any, args: argparse.Namespace) -> int:
 
             if not args.no_backup:
                 report["backup"] = str(
-                    await backup_existing_plugin(afc, pdir, dev_id, vault_name, args.plugin, state_before)
+                    await backup_existing_plugin(
+                        afc, pdir, dev_id, vault_name, args.plugin, state_before
+                    )
                 )
 
             with contextlib.suppress(Exception):
@@ -587,8 +634,12 @@ async def cmd_deploy(lockdown: Any, args: argparse.Namespace) -> int:
 
             pushed: dict[str, Any] = {}
             for name, path in files.items():
-                pushed[name] = await afc_put_verified(afc, f"{pdir}/{name}", Path(path).read_bytes())
-            pushed[".hotreload"] = await afc_put_verified(afc, f"{pdir}/.hotreload", b"")
+                pushed[name] = await afc_put_verified(
+                    afc, f"{pdir}/{name}", Path(path).read_bytes()
+                )
+            pushed[".hotreload"] = await afc_put_verified(
+                afc, f"{pdir}/.hotreload", b""
+            )
             report["pushed"] = pushed
             if not all(entry.get("ok") for entry in pushed.values()):
                 print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -600,8 +651,40 @@ async def cmd_deploy(lockdown: Any, args: argparse.Namespace) -> int:
         report["runtimeAfter"] = await read_runtime_state(session, args.plugin)
 
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    instantiated = (report.get("runtimeAfter", {}).get("plugin") or {}).get("instantiated")
+    instantiated = (report.get("runtimeAfter", {}).get("plugin") or {}).get(
+        "instantiated"
+    )
     return 0 if instantiated else 2
+
+
+async def _stage_and_swap(
+    afc: Any, local: Path, remote: str, expected: dict[str, Any]
+) -> None:
+    """Verify on the same filesystem before moving the live plugin aside."""
+    stage = f"{posixpath.dirname(remote)}/.omd-restore-{uuid4().hex}"
+    staged = f"{stage}/{local.name}"
+    # Keep the rollback copy outside the staging dir even if rollback fails.
+    previous = f"{stage}-previous"
+    await afc.makedirs(stage)
+    try:
+        await afc.push(str(local), stage, progress_bar=False)
+        if await collect_remote_file_manifest(afc, staged) != expected:
+            raise SystemExit(
+                "Restore verification failed: staged files differ from the backup manifest."
+            )
+        replacing = await afc.exists(remote)
+        if replacing:
+            await afc.rename(remote, previous)
+        try:
+            await afc.rename(staged, remote)
+        except BaseException:
+            if replacing:
+                await afc.rename(previous, remote)
+            raise
+        if replacing:
+            await afc.rm(previous)
+    finally:
+        await afc.rm(stage)
 
 
 async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
@@ -612,10 +695,28 @@ async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
 
     remote_plugin_dir = manifest["remotePluginDir"]
-    remote_parent = remote_plugin_dir.rsplit("/", 1)[0]
     plugin = manifest["pluginId"]
     vault_name = manifest.get("vaultName")
-    local_plugin_dir = source / posixpath.basename(remote_plugin_dir)
+    validate_segment(plugin, "Plugin ID")
+    validate_segment(vault_name, "Vault name")
+    local_plugin_dir = source / plugin
+    existed = manifest.get("remotePluginDirExisted")
+    expected = manifest.get("fileManifest")
+    if not isinstance(existed, bool) or not isinstance(expected, dict):
+        raise SystemExit(
+            "Invalid backup manifest: expected remotePluginDirExisted and fileManifest."
+        )
+    if existed:
+        if not local_plugin_dir.is_dir() or local_plugin_dir.is_symlink():
+            raise SystemExit(
+                f"Backup plugin folder not found or unsafe: {local_plugin_dir}"
+            )
+        if collect_local_file_manifest(local_plugin_dir) != expected:
+            raise SystemExit("Backup files do not match the recorded file manifest.")
+    elif expected or local_plugin_dir.exists():
+        raise SystemExit(
+            "Backup contains plugin files but records no original plugin directory."
+        )
 
     expected_device = manifest.get("deviceId")
     current_device = device_id(lockdown)
@@ -634,20 +735,20 @@ async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
                 "Backup plugin path does not match the connected device's current vault path.\n"
                 f"backup={remote_plugin_dir} current={expected_dir}"
             )
-        if await afc.exists(remote_plugin_dir):
-            undeleted = await afc.rm(remote_plugin_dir, force=True)
-            if undeleted:
-                raise SystemExit(f"Could not remove current remote plugin dir: {undeleted}")
-
-        if manifest.get("remotePluginDirExisted"):
-            if not local_plugin_dir.is_dir():
-                raise SystemExit(f"Backup plugin folder not found: {local_plugin_dir}")
-            await afc.push(str(local_plugin_dir), remote_parent)
-            if await collect_remote_file_manifest(afc, remote_plugin_dir) != collect_local_file_manifest(local_plugin_dir):
-                raise SystemExit("Restore verification failed; remote folder does not match the backup.")
+        if existed:
+            await _stage_and_swap(afc, local_plugin_dir, remote_plugin_dir, expected)
             print(f"Restored {local_plugin_dir} -> {remote_plugin_dir}")
         else:
-            print(f"Removed {remote_plugin_dir}; backup recorded no plugin dir existed before deploy.")
+            if await afc.exists(remote_plugin_dir):
+                undeleted = await afc.rm(remote_plugin_dir, force=True)
+                if undeleted:
+                    raise SystemExit(
+                        f"Could not remove current remote plugin dir: {undeleted}"
+                    )
+            print(
+                f"Removed {remote_plugin_dir}; backup recorded no plugin dir existed before deploy."
+            )
+            return 0
     finally:
         await afc.close()
 
@@ -656,7 +757,7 @@ async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
     async with inspector_session(lockdown, args.bundle) as (_target, session):
         result = await enable_plugin(session, plugin)
     print(json.dumps({"reload": result}, indent=2, ensure_ascii=False))
-    return 0
+    return 2 if result.get("ok") is False else 0
 
 
 async def existing_vault_files_afc(afc: Any, vault_path: str) -> set[str]:
@@ -668,8 +769,11 @@ async def existing_vault_files_afc(afc: Any, vault_path: str) -> set[str]:
 
 
 async def provision_scratch_vault(
-    afc: Any, vault_name: str, plugin: str | None,
-    files: dict[str, str] | None, data_seed: bytes | None,
+    afc: Any,
+    vault_name: str,
+    plugin: str | None,
+    files: dict[str, str] | None,
+    data_seed: bytes | None,
 ) -> dict[str, Any]:
     """Write the vault skeleton (and plugin artifacts, hash-verified) over AFC.
 
@@ -688,7 +792,7 @@ async def provision_scratch_vault(
         await afc.set_file_contents(full, entry.content)
 
     plugin_report: dict[str, Any] | None = None
-    if files:
+    if files and plugin is not None:
         pdir = plugin_dir_for(vault_path, plugin)
         await afc.makedirs(pdir)
         pushed = {
@@ -727,10 +831,21 @@ async def cmd_provision(lockdown: Any, args: argparse.Namespace) -> int:
             if existed:
                 undeleted = await afc.rm(vault_path, force=True)
                 if undeleted:
-                    raise SystemExit(f"Could not fully remove {vault_path}: {undeleted}")
-            print(json.dumps({"action": "remove", "vaultPath": vault_path,
-                              "vaultName": vault_name, "vaultNameSource": vault_name_source,
-                              "removed": existed}, indent=2))
+                    raise SystemExit(
+                        f"Could not fully remove {vault_path}: {undeleted}"
+                    )
+            print(
+                json.dumps(
+                    {
+                        "action": "remove",
+                        "vaultPath": vault_path,
+                        "vaultName": vault_name,
+                        "vaultNameSource": vault_name_source,
+                        "removed": existed,
+                    },
+                    indent=2,
+                )
+            )
             return 0
 
         prov.guard_provision_vault(
@@ -738,7 +853,9 @@ async def cmd_provision(lockdown: Any, args: argparse.Namespace) -> int:
         )
         files = resolve_plugin_files(args) if args.plugin else None
         data_seed = Path(args.data).expanduser().read_bytes() if args.data else None
-        provisioned = await provision_scratch_vault(afc, vault_name, args.plugin, files, data_seed)
+        provisioned = await provision_scratch_vault(
+            afc, vault_name, args.plugin, files, data_seed
+        )
         plugin_report = provisioned["plugin"]
     finally:
         await afc.close()
@@ -772,7 +889,9 @@ async def cmd_provision(lockdown: Any, args: argparse.Namespace) -> int:
         "openVaultHint": prov.open_hint(args.open, args.plugin, "ios"),
     }
     print(json.dumps(report, indent=2, ensure_ascii=False))
-    if plugin_report and not all(entry.get("ok") for entry in plugin_report["pushed"].values()):
+    if plugin_report and not all(
+        entry.get("ok") for entry in plugin_report["pushed"].values()
+    ):
         raise SystemExit("At least one pushed plugin file failed byte verification.")
     return 0
 
@@ -829,8 +948,12 @@ async def cmd_logs(lockdown: Any, args: argparse.Namespace) -> int:
 
         def emit(message: dict[str, Any]) -> None:
             event = format_console_event(message, utc_now_iso())
-            print(json.dumps(event, ensure_ascii=False) if args.json
-                  else format_console_line(event), flush=True)
+            print(
+                json.dumps(event, ensure_ascii=False)
+                if args.json
+                else format_console_line(event),
+                flush=True,
+            )
 
         install_console_capture(session, emit)
         if not args.json:
@@ -845,14 +968,20 @@ def cmd_backups(args: argparse.Namespace) -> int:
     entries = []
     for backup in iter_backups():
         data = json.loads((backup / "backup-manifest.json").read_text(encoding="utf-8"))
-        entries.append({
-            "path": str(backup),
-            "createdAt": data.get("createdAt"),
-            "pluginId": data.get("pluginId"),
-            "vaultName": data.get("vaultName"),
-            "remotePluginDirExisted": data.get("remotePluginDirExisted"),
-        })
-    print(json.dumps({"backupRoot": str(root), "backups": entries}, indent=2, ensure_ascii=False))
+        entries.append(
+            {
+                "path": str(backup),
+                "createdAt": data.get("createdAt"),
+                "pluginId": data.get("pluginId"),
+                "vaultName": data.get("vaultName"),
+                "remotePluginDirExisted": data.get("remotePluginDirExisted"),
+            }
+        )
+    print(
+        json.dumps(
+            {"backupRoot": str(root), "backups": entries}, indent=2, ensure_ascii=False
+        )
+    )
     return 0
 
 
@@ -878,7 +1007,9 @@ _ASYNC_COMMANDS = {
 
 
 def dispatch(args: argparse.Namespace) -> int:
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(
+        level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s"
+    )
     if args.cmd == "backups":
         return cmd_backups(args)
 

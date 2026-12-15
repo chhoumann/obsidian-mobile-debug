@@ -1,4 +1,5 @@
 """iOS pure helpers: backup path derivation, vault guards, file resolution."""
+
 import argparse
 from pathlib import Path
 
@@ -32,7 +33,10 @@ def test_backup_dir_for_sanitizes_segments(monkeypatch, tmp_path):
 
 
 def test_plugin_dir_for():
-    assert ios.plugin_dir_for("/Documents/notes", "dataview") == "/Documents/notes/.obsidian/plugins/dataview"
+    assert (
+        ios.plugin_dir_for("/Documents/notes", "dataview")
+        == "/Documents/notes/.obsidian/plugins/dataview"
+    )
 
 
 def test_looks_like_test_vault():
@@ -122,7 +126,8 @@ def test_guard_real_vault_includes_identity_when_available():
 
     args = argparse.Namespace(confirm_real_vault=False, test_vault=None)
     identity = prov.vault_identity(
-        "notes", "/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/Documents/notes"
+        "notes",
+        "/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/Documents/notes",
     )
     with pytest.raises(SystemExit) as excinfo:
         ios.guard_real_vault("notes", args, "deploy", identity)
@@ -132,10 +137,14 @@ def test_guard_real_vault_includes_identity_when_available():
     assert "Mobile Documents" in message
 
 
-def test_cmd_provision_remove_deletes_scratch_while_another_vault_is_open(monkeypatch, capsys):
+def test_cmd_provision_remove_deletes_scratch_while_another_vault_is_open(
+    monkeypatch, capsys
+):
     phone = FakePhone("documents/notes", {"/Documents/notes", IOS_SCRATCH_DIR})
     fake_ios(monkeypatch, phone)
-    args = build_parser().parse_args(["ios", "provision", "--remove", "--vault", SCRATCH])
+    args = build_parser().parse_args(
+        ["ios", "provision", "--remove", "--vault", SCRATCH]
+    )
     assert outcome(ios.cmd_provision(object(), args)) == 0
     assert phone.dirs == {"/Documents/notes"}
 
@@ -143,7 +152,9 @@ def test_cmd_provision_remove_deletes_scratch_while_another_vault_is_open(monkey
 def test_cmd_provision_remove_refuses_the_open_vault(monkeypatch):
     phone = FakePhone(f"documents/{SCRATCH}", {IOS_SCRATCH_DIR})
     fake_ios(monkeypatch, phone)
-    args = build_parser().parse_args(["ios", "provision", "--remove", "--vault", SCRATCH])
+    args = build_parser().parse_args(
+        ["ios", "provision", "--remove", "--vault", SCRATCH]
+    )
     result = outcome(ios.cmd_provision(object(), args))
     assert IOS_SCRATCH_DIR in phone.dirs
     assert isinstance(result, SystemExit) and "Open another vault" in str(result)
@@ -152,7 +163,30 @@ def test_cmd_provision_remove_refuses_the_open_vault(monkeypatch):
 def test_cmd_provision_remove_refuses_name_match_without_recorded_path(monkeypatch):
     phone = FakePhone(None, {IOS_SCRATCH_DIR}, loaded=SCRATCH)
     fake_ios(monkeypatch, phone)
-    args = build_parser().parse_args(["ios", "provision", "--remove", "--vault", SCRATCH])
+    args = build_parser().parse_args(
+        ["ios", "provision", "--remove", "--vault", SCRATCH]
+    )
     result = outcome(ios.cmd_provision(object(), args))
     assert IOS_SCRATCH_DIR in phone.dirs
     assert isinstance(result, SystemExit) and "Open another vault" in str(result)
+
+
+def test_slow_inspector_poll_counts_towards_eval_deadline():
+    import asyncio
+
+    class SlowInspector:
+        async def runtime_evaluate(self, expression, return_by_value):
+            if expression.startswith("JSON.stringify"):
+                await asyncio.sleep(0.1)
+                return '{"ok":"42"}'
+
+    with pytest.raises(TimeoutError, match="eval timed out"):
+        asyncio.run(ios.ev(SlowInspector(), "slow()", timeout=0.03))
+
+
+def test_missing_ios_dependency_explains_extra(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", None)
+    with pytest.raises(SystemExit, match="--extra ios"):
+        ios.dispatch(build_parser().parse_args(["ios", "pages"]))

@@ -1,4 +1,5 @@
 """Provisioning pure logic: skeleton content, guards, idempotency planning."""
+
 import json
 
 import pytest
@@ -149,7 +150,8 @@ def test_derive_sibling_vault_path_refuses_non_documents_container_dir():
     # In-container but not directly under Documents: still not where AFC provisioned.
     with pytest.raises(SystemExit):
         prov.derive_sibling_vault_path(
-            "/var/mobile/Containers/Data/Application/UUID/Library/Vaults/Notes", "omd-scratch"
+            "/var/mobile/Containers/Data/Application/UUID/Library/Vaults/Notes",
+            "omd-scratch",
         )
 
 
@@ -162,21 +164,26 @@ def test_open_hint_reflects_open_and_plugin():
 
 # ---------- issue #4: plugin-namespaced default scratch-vault names ----------
 def test_resolve_vault_name_explicit_wins():
-    assert prov.resolve_vault_name("my-scratch", "quickadd") == ("my-scratch", "explicit")
+    assert prov.resolve_vault_name("my-scratch", "quickadd") == (
+        "my-scratch",
+        "explicit",
+    )
 
 
 def test_resolve_vault_name_derives_from_plugin():
-    assert prov.resolve_vault_name(None, "quickadd") == ("quickadd-omd-scratch", "derived")
+    assert prov.resolve_vault_name(None, "quickadd") == (
+        "quickadd-omd-scratch",
+        "derived",
+    )
 
 
 def test_resolve_vault_name_default_without_plugin():
     assert prov.resolve_vault_name(None, None) == ("omd-scratch", "default")
 
 
-def test_resolve_vault_name_sanitizes_spaces_and_path_chars():
-    name, source = prov.resolve_vault_name(None, "My Plugin!/..\\v2")
-    assert source == "derived"
-    assert name == "my-plugin-..-v2-omd-scratch"
+def test_sanitize_vault_segment_handles_spaces_and_path_chars():
+    name = prov.sanitize_vault_segment("My Plugin!/..\\v2")
+    assert name == "my-plugin-..-v2"
     assert "/" not in name and "\\" not in name and " " not in name
 
 
@@ -190,9 +197,11 @@ def test_resolve_vault_name_unsanitizable_plugin_falls_back_to_default():
 
 
 def test_derived_names_always_pass_the_scratch_guard():
-    for plugin in ("quickadd", "My Plugin", "a/b", "UPPER_case.v2"):
+    for plugin in ("quickadd", "My Plugin", "a-b", "UPPER_case.v2"):
         name, _ = prov.resolve_vault_name(None, plugin)
-        prov.guard_provision_vault(name, confirm_real=False, test_vault=None)  # no raise
+        prov.guard_provision_vault(
+            name, confirm_real=False, test_vault=None
+        )  # no raise
         prov.guard_remove_vault(name)  # no raise
 
 
@@ -202,7 +211,9 @@ def test_sanitize_vault_segment_strips_leading_trailing_dots_and_dashes():
 
 # ---------- issue #5: storage-backed vault identity ----------
 APP_PATH = "/var/mobile/Containers/Data/Application/ABC-123/Documents/omd-scratch"
-ICLOUD_PATH = "/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/Documents/omd-scratch"
+ICLOUD_PATH = (
+    "/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/Documents/omd-scratch"
+)
 EXTERNAL_PATH = "/private/var/mobile/Containers/Shared/AppGroup/XYZ/File Provider Storage/omd-scratch"
 
 
@@ -263,6 +274,7 @@ def test_afc_vault_corresponds_no_selection_is_false():
 
 def test_derive_sibling_error_names_storage_kind():
     import pytest as _pytest
+
     with _pytest.raises(SystemExit) as excinfo:
         prov.derive_sibling_vault_path(ICLOUD_PATH, "omd-scratch")
     assert "icloud-backed" in str(excinfo.value)
@@ -287,8 +299,14 @@ def test_afc_vault_corresponds_relative_form():
 
 
 def test_derive_sibling_vault_path_relative_form_preserves_prefix():
-    assert prov.derive_sibling_vault_path("documents/notes", "omd-scratch") == "documents/omd-scratch"
-    assert prov.derive_sibling_vault_path("Documents/notes", "omd-scratch") == "Documents/omd-scratch"
+    assert (
+        prov.derive_sibling_vault_path("documents/notes", "omd-scratch")
+        == "documents/omd-scratch"
+    )
+    assert (
+        prov.derive_sibling_vault_path("Documents/notes", "omd-scratch")
+        == "Documents/omd-scratch"
+    )
 
 
 def test_derive_sibling_vault_path_absolute_form_unchanged():
@@ -309,7 +327,10 @@ def test_open_vault_js_with_trust_sets_per_vault_key():
 
 
 def test_trust_vault_js_targets_exact_path():
-    assert prov.trust_vault_js("documents/a") == 'localStorage.setItem("enable-plugin-documents/a", "true")'
+    assert (
+        prov.trust_vault_js("documents/a")
+        == 'localStorage.setItem("enable-plugin-documents/a", "true")'
+    )
 
 
 def test_forget_vault_js_deregisters_and_drops_trust():
@@ -321,10 +342,41 @@ def test_forget_vault_js_deregisters_and_drops_trust():
 
 def test_afc_vault_corresponds_requires_documents_parent():
     """App-container storage alone is not enough: .../Library/Vaults/<name> must fail."""
-    library_path = "/var/mobile/Containers/Data/Application/ABC-123/Library/Vaults/omd-scratch"
+    library_path = (
+        "/var/mobile/Containers/Data/Application/ABC-123/Library/Vaults/omd-scratch"
+    )
     assert prov.classify_storage(library_path) == "app-container"
     assert prov.afc_vault_corresponds(library_path, "omd-scratch") is False
 
 
 def test_afc_vault_corresponds_trailing_slash_tolerated():
     assert prov.afc_vault_corresponds(APP_PATH + "/", "omd-scratch") is True
+
+
+@pytest.mark.parametrize("name", ["Latest", "Contest", "debugging", "sandboxed"])
+def test_substrings_cannot_unlock_writes(name):
+    from obsidian_mobile_debug import android, ios
+
+    for module in (prov, android, ios):
+        assert not module.looks_like_test_vault(name), (
+            f"{name} unlocked {module.__name__}"
+        )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Latest", "test", "my-debug", "scratch-notes", "../omd-scratch", "a/omd-scratch"],
+)
+def test_deletion_requires_omd_scratch_identity(name):
+    with pytest.raises(SystemExit):
+        prov.guard_remove_vault(name)
+
+
+@pytest.mark.parametrize(
+    "bad", ["", ".", "..", "../test", "a/b", "a\\b", "test\x00bad"]
+)
+def test_vault_and_plugin_are_single_path_segments(bad):
+    with pytest.raises(SystemExit):
+        prov.resolve_vault_name(bad, "plugin")
+    with pytest.raises(SystemExit):
+        prov.resolve_vault_name("omd-scratch", bad)

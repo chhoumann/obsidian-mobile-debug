@@ -11,6 +11,7 @@ async def safe_ls(afc, p):
     except AfcException as e:
         return f"<err: {e}>"
 
+
 async def main():
     ld = await create_using_usbmux()
     afc = await HouseArrestService.create(ld, "md.obsidian", documents_only=True)
@@ -33,5 +34,6 @@ async def main():
                 break
     finally:
         await afc.close()
+
 
 asyncio.run(main())

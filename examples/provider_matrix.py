@@ -4,6 +4,7 @@ For a set of shows (resolved to feeds via the iTunes Search API), grab the
 latest episode enclosure and measure what the streaming downloader actually
 faces per chunk: redirect-chain depth, Range/206 support, and total size.
 """
+
 import json
 import re
 import urllib.parse
@@ -25,14 +26,29 @@ UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"
 
 
 def itunes_feed(term):
-    u = "https://itunes.apple.com/search?media=podcast&limit=1&term=" + urllib.parse.quote(term)
-    d = json.load(urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": UA}), timeout=25))
-    return (d["results"][0].get("feedUrl") if d.get("results") else None)
+    u = (
+        "https://itunes.apple.com/search?media=podcast&limit=1&term="
+        + urllib.parse.quote(term)
+    )
+    d = json.load(
+        urllib.request.urlopen(
+            urllib.request.Request(u, headers={"User-Agent": UA}), timeout=25
+        )
+    )
+    return d["results"][0].get("feedUrl") if d.get("results") else None
 
 
 def first_enclosure(feedurl):
-    xml = urllib.request.urlopen(urllib.request.Request(feedurl, headers={"User-Agent": UA}), timeout=30).read().decode("utf-8", "replace")
-    m = re.search(r'<enclosure[^>]*url="([^"]+?\.mp3[^"]*)"', xml) or re.search(r'<enclosure[^>]*url="([^"]+)"', xml)
+    xml = (
+        urllib.request.urlopen(
+            urllib.request.Request(feedurl, headers={"User-Agent": UA}), timeout=30
+        )
+        .read()
+        .decode("utf-8", "replace")
+    )
+    m = re.search(r'<enclosure[^>]*url="([^"]+?\.mp3[^"]*)"', xml) or re.search(
+        r'<enclosure[^>]*url="([^"]+)"', xml
+    )
     return m.group(1).replace("&amp;", "&") if m else None
 
 
@@ -76,7 +92,9 @@ def measure(url):
 
 
 def main():
-    print(f"{'show':28} {'startHost':22} {'finalHost':26} {'redir':5} {'206':4} {'MB':>6}")
+    print(
+        f"{'show':28} {'startHost':22} {'finalHost':26} {'redir':5} {'206':4} {'MB':>6}"
+    )
     print("-" * 100)
     rows = []
     for show in SHOWS:
@@ -90,8 +108,10 @@ def main():
             if "error" in m:
                 print(f"{show[:27]:28} <err: {m['error']}>")
                 continue
-            print(f"{show[:27]:28} {m['startHost'][:21]:22} {m['finalHost'][:25]:26} "
-                  f"{m['redirects']:^5} {('yes' if m['range206'] else 'NO'):4} {m['sizeMB']!s:>6}")
+            print(
+                f"{show[:27]:28} {m['startHost'][:21]:22} {m['finalHost'][:25]:26} "
+                f"{m['redirects']:^5} {('yes' if m['range206'] else 'NO'):4} {m['sizeMB']!s:>6}"
+            )
             rows.append({"show": show, "url": enc, **m})
         except Exception as e:  # noqa: BLE001
             print(f"{show[:27]:28} <fail: {str(e)[:50]}>")

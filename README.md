@@ -53,6 +53,10 @@ uv sync --locked --no-dev
 uv run --locked --no-dev omd --help
 ```
 
+macOS includes the iOS transport by default. Other platforms install only
+`websockets` at runtime. For iOS on those hosts, add `--extra ios` to
+`uv sync` and `uv run`, for example `uv run --locked --extra ios omd ios pages`.
+
 To put `omd` on your PATH, link the locked environment's entry point:
 
 ```bash
@@ -65,7 +69,7 @@ never picks up a publish that hasn't had time to be vetted.
 
 ### iOS prerequisites
 
-- macOS, iPhone connected via USB and unlocked/trusted.
+- An unlocked iPhone connected over USB and trusted by the host. macOS is the primary host.
 - On the phone: **Settings -> Apps -> Safari -> Advanced -> Web Inspector = ON**
   (iOS 18+ path). The target app's WebView must be `isInspectable` - Obsidian is.
 - On **iOS 17+ the webinspector + AFC services work directly over usbmux - no
@@ -211,8 +215,8 @@ WebView app. Android commands take `--port` (default `9333`) for the CDP forward
 | `deploy --plugin <id> --repo <path> --vault-path <abs>` | `adb push` the build to `<vault-path>/.obsidian/plugins/<id>`, then reload. |
 | `provision [--plugin <id> --repo <path>] [--open] [--remove]` | Create a scratch vault with an `.obsidian` skeleton (optionally deploy a plugin), open it, or tear it down. See [Provision](#provisioning-a-scratch-vault). |
 | `verify --plugin <id> --repo <path> [--probe <file\|name>]...` | The complete verification loop in one command. See [Verify](#the-verify-loop). |
-| `reload --plugin <id>` | `setEnable(true)` then disable -> enable the plugin. |
-| `logs [--seconds N]` | Stream logcat lines matching Obsidian/WebView/crash. |
+| `reload --plugin <id>` | Run `setEnable(true)`, then disable and re-enable the plugin. Exits 2 if the plugin is disabled or has no instance. |
+| `logs [--seconds N] [--json]` | Stream logcat lines matching Obsidian, WebView, Chromium, fatal or crash. With `--json`, emit one `{"event":"logcat","line":"..."}` object per line. |
 
 `deploy` derives the build files from `--repo` (`main.js` at the repo root or
 `build/main.js`; `manifest.json`; optional `styles.css`); override any with
@@ -300,13 +304,15 @@ writing the same per-vault localStorage flag the Trust button would set
 (`enable-plugin-<vault-path>`), so the switch is fully hands-off. Restoring or
 opening a user's own vault never touches their trust decision.
 
-**Safety.** Provisioning refuses a non-scratch-named vault (name must contain one
-of `test`, `scratch`, `debug`, `sandbox`) without `--confirm-real-vault`; the
-default `omd-scratch` always passes. `--remove` is **scratch-only by design**: it
-deletes the whole vault directory, so it has no override at all and can never
-remove a real vault - not even with `--confirm-real-vault`. It also needs
-Obsidian running, and refuses to delete the vault Obsidian has open: open
-another vault first.
+**Safety.** Provisioning recognizes `test`, `scratch`, `debug` and `sandbox` as
+separate words, including in `MyScratchVault`. A name like `Latest` needs
+`--confirm-real-vault` or an exact `--test-vault` match. Vault names and plugin
+IDs must each be a single path segment.
+
+**Deletion.** Only use `omd-scratch` and names ending in `-omd-scratch` for
+disposable vaults. Both `--remove` and `verify --cleanup` can delete the entire
+directory, including pre-existing contents. They accept only those names,
+even with `--confirm-real-vault`. Keep Obsidian running with another vault open.
 
 ## The verify loop
 
@@ -356,23 +362,24 @@ single JSON document as proof.
 The phone vault is real data. Guards, strongest first:
 
 - **`--confirm-real-vault`.** `deploy` and `reload` refuse to touch a vault whose
-  name doesn't look like a test vault (contains none of `test`, `scratch`,
+  name lacks a test word (one of `test`, `scratch`,
   `debug`, `sandbox`) unless you pass `--confirm-real-vault`, or whitelist the
   exact name with `--test-vault <name>`.
 - **Open-vault match (iOS/Android deploy).** Deploy refuses unless the vault open
   in the WebView is the same one the files are being written to, so you can't push
-  into a background vault by accident.
+  into a background vault by accident. Android compares the runtime base path
+  with `--vault-path` using `adb shell realpath` and refuses an unknown path.
 - **Backup + byte-verify (iOS).** Every deploy snapshots the existing plugin
   folder and verifies it before writing, and verifies each pushed file after.
-  `restore` puts it back (and re-checks the device id and vault path first).
+  `restore` checks the device ID, vault path and local files against the backup
+  manifest. It verifies the staged copy on the phone before swapping folders
+  and attempts rollback if the swap fails. A backup recording no previous
+  plugin directory removes the installed directory.
 - **Android has no backup/restore path.** `adb push` is not snapshot-verified, so
   Android `deploy` is intended for a **disposable scratch vault** and always
   requires the confirm flag for a non-test-named vault.
-- **`provision` writes into a fresh vault; `provision --remove` is scratch-only.**
-  Provisioning needs `--confirm-real-vault` for a non-scratch name; removal deletes
-  a whole vault dir and therefore has *no* override - a real vault can never be
-  removed by this tool, and neither can the vault Obsidian has open. See
-  [Provision](#provisioning-a-scratch-vault).
+- **Whole-vault deletion** requires an OMD scratch name and a closed vault.
+  See [Provision](#provisioning-a-scratch-vault).
 
 Set `OMD_BACKUP_DIR` to relocate the backup root.
 
@@ -411,6 +418,9 @@ the CLI and are kept as recipes; see `examples/README.md`.
 uv sync --locked
 uv run --locked pytest -q
 uv run --locked ruff check
+uv run --locked ruff format --check
+uv run --locked ty check src tests
+uv run --locked --extra ios pytest -q
 ```
 
 ## Key learnings / gotchas
