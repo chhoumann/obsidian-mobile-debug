@@ -1026,7 +1026,7 @@ wheels = [
 
 [[package]]
 name = "obsidian-mobile-debug"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "pymobiledevice3", marker = "sys_platform == 'darwin'" },
