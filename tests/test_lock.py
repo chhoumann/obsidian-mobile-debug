@@ -9,6 +9,7 @@ import textwrap
 import pytest
 
 from obsidian_mobile_debug import lock
+from obsidian_mobile_debug.errors import OmdError
 
 
 @pytest.fixture()
@@ -39,7 +40,7 @@ def test_contention_fails_fast_with_owner_details(lock_dir):
     """flock is per open-file-description, so a second open in this process contends."""
     with (
         lock.inspector_lock("dev", "bundle"),
-        pytest.raises(SystemExit) as excinfo,
+        pytest.raises(OmdError) as excinfo,
         lock.inspector_lock("dev", "bundle"),
     ):
         pass
@@ -89,7 +90,7 @@ def test_corrupt_lock_file_reports_unknown_owner(lock_dir):
     path.write_text("not json", encoding="utf-8")
     with (
         lock.inspector_lock("dev", "bundle"),
-        pytest.raises(SystemExit) as excinfo,
+        pytest.raises(OmdError) as excinfo,
         lock.inspector_lock("dev", "bundle"),
     ):
         pass
@@ -119,11 +120,12 @@ def test_cross_process_contention(lock_dir):
     """A real second process must fail fast with the owner's pid in the message."""
     child = textwrap.dedent("""
         import sys
+        from obsidian_mobile_debug.errors import OmdError
         from obsidian_mobile_debug.lock import inspector_lock
         try:
             with inspector_lock("dev", "bundle"):
                 pass
-        except SystemExit as e:
+        except OmdError as e:
             print(e)
             sys.exit(3)
         sys.exit(0)

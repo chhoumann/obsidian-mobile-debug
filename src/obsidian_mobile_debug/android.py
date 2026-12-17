@@ -2,17 +2,21 @@
 
 Android's WebView speaks standard CDP (unlike iOS's WIP), so once the app's
 ``webview_devtools_remote_<pid>`` unix socket is forwarded to a localhost TCP
-port, ``Runtime.evaluate`` does everything. This module owns:
+port, ``Runtime.evaluate`` does everything. ``AndroidDevice`` owns:
 
+- the adb serial every command targets (``--device`` / ``OMD_DEVICE`` /
+  ``ANDROID_SERIAL``; several attached devices without one is an error),
 - socket auto-discovery (``adb shell cat /proc/net/unix``, falling back to
   ``pidof`` to construct the name),
-- automatic ``adb forward`` setup and teardown (configurable local port),
+- an ephemeral ``adb forward tcp:0`` per command, removed on exit, so
+  concurrent runs never share or tear down each other's port,
 - ONE shared CDP ``ev()`` (awaitPromise) used by every subcommand.
 
-adb is invoked as a subprocess; websockets is imported lazily. Neither is
-touched during argument parsing, so ``--help`` works without a device. Broad
-``except`` blocks re-raise ``SystemExit`` with a concrete next step on purpose:
-adb/CDP errors are opaque and the hint is the value.
+adb is invoked as a subprocess bounded by ``ADB_TIMEOUT``; websockets is
+imported lazily. Neither is touched during argument parsing, so ``--help``
+works without a device. Broad ``except`` blocks re-raise ``DeviceError`` with
+a concrete next step on purpose: adb/CDP errors are opaque and the hint is the
+value.
 
 Android has no backup/restore path (adb push is not snapshot-verified), so
 ``deploy`` targets a disposable scratch vault and requires --confirm-real-vault.
@@ -29,46 +33,43 @@ import posixpath
 import shlex
 import subprocess
 import sys
-import time
-from datetime import UTC
-from pathlib import Path
 from typing import Any
 
-from .provision import SAFE_VAULT_TOKENS, looks_like_test_vault, validate_segment
-
-# Obsidian defines the `app` global only once a vault is open. Without it the
-# page is either still starting or has settled on onboarding / the vault
-# chooser, which are the only states that prove no vault is open.
-VAULT_STATE_JS = """(() => {
-    if (window.app) return {settled: true, name: window.app.vault?.getName?.() ?? null};
-    const screen = document.querySelector(".mobile-onboarding-screen, .mobile-vault-chooser-screen");
-    return {settled: Boolean(screen), name: null};
-})()"""
-NO_VAULT_MESSAGE = (
-    "Obsidian has no vault open (onboarding or vault chooser). "
-    "`omd android provision --open` creates and opens a scratch vault."
+from . import provision as prov
+from .commands import cmd_eval, cmd_provision, cmd_reload, print_json
+from .device import (
+    EVAL_TIMEOUT,
+    NO_VAULT_MESSAGE,
+    choose_device,
+    guard_real_vault,
+    in_vault,
+    read_runtime_state,
+    reload_plugin,
+    requested_device,
+    resolve_plugin_files,
+    utc_now_iso,
 )
+from .errors import DeviceError, OmdError
+from .provision import validate_segment
+
 ALL_FILES_ACCESS_OP = "MANAGE_EXTERNAL_STORAGE"
-VAULT_SWITCH_TIMEOUT = 90.0
-RECONNECT_POLL_SECONDS = 2.0
+# Matches android_setup's per-command adb bound: a shell command, forward, or
+# push of a plugin bundle finishes in seconds on a live transport, so two
+# minutes only trips when adb or the device transport is wedged.
+ADB_TIMEOUT = 120.0
+DEVICE_HINT = (
+    "Start an emulator (`omd android setup`) or connect a device with USB "
+    "debugging enabled, then check `adb devices`."
+)
 
 
 # ---------- pure helpers (no device, safe to import/unit-test) ----------
-def js(value: str) -> str:
-    return json.dumps(value)
-
-
 def adb_bin() -> str:
     if configured := os.environ.get("ADB"):
         return configured
-    if sdk_root := os.environ.get("ANDROID_SDK_ROOT"):
-        candidate = Path(sdk_root).expanduser() / "platform-tools" / "adb"
-        if candidate.is_file():
-            return str(candidate)
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    candidate = (
-        cache / "obsidian-mobile-debug" / "android-sdk" / "platform-tools" / "adb"
-    )
+    from .android_setup import default_sdk_root
+
+    candidate = default_sdk_root() / "platform-tools" / "adb"
     return str(candidate) if candidate.is_file() else "adb"
 
 
@@ -80,86 +81,76 @@ def forward_remove_command(port: int) -> list[str]:
     return ["forward", "--remove", f"tcp:{port}"]
 
 
+def unix_socket_names(table: str) -> set[str]:
+    """Socket names in ``/proc/net/unix`` (abstract names lose their ``@``)."""
+    return {word.removeprefix("@") for word in table.split()}
+
+
+def parse_adb_devices(output: str) -> list[str]:
+    """Serials `adb devices` reports as usable (state ``device``)."""
+    serials = []
+    for line in output.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            serials.append(parts[0])
+    return serials
+
+
 def normalize_android_path(path: str) -> str:
     normalized = posixpath.normpath(path.strip())
     if not normalized.startswith("/"):
-        raise SystemExit(f"Android vault path must be absolute: {path!r}")
+        raise OmdError(f"Android vault path must be absolute: {path!r}")
     return normalized
 
 
-def guard_real_vault(vault_name: str, args: argparse.Namespace, operation: str) -> None:
-    if getattr(args, "confirm_real_vault", False):
-        return
-    if looks_like_test_vault(vault_name, getattr(args, "test_vault", None)):
-        return
-    raise SystemExit(
-        f"Refusing to {operation} against vault {vault_name!r}: it does not look like a test "
-        f"vault (name contains none of {SAFE_VAULT_TOKENS}). Android deploy has no backup/restore "
-        f"path.\nRe-run with --confirm-real-vault to proceed, or --test-vault {vault_name!r} to "
-        f"whitelist this name."
-    )
+def android_vault_dir(root: str, vault_name: str) -> str:
+    """Absolute on-device vault path from a parent root and a vault name."""
+    validate_segment(vault_name, "Vault name")
+    return normalize_android_path(f"{root}/{vault_name}")
 
 
 # ---------- adb ----------
-def run_adb(args: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+def run_adb(
+    args: list[str], *, check: bool = True, timeout: float = ADB_TIMEOUT
+) -> subprocess.CompletedProcess[str]:
+    command = " ".join(args)
     try:
         return subprocess.run(
             [adb_bin(), *args],
             check=check,
             text=True,
             capture_output=True,
+            timeout=timeout,
         )
     except FileNotFoundError as exc:
-        raise SystemExit(
+        raise DeviceError(
             f"adb not found ({adb_bin()!r}). Install Android platform-tools and/or set the ADB "
             "environment variable to its path."
         ) from exc
-    except subprocess.CalledProcessError as exc:
-        raise SystemExit(
-            f"adb {' '.join(args)} failed: {exc.stderr.strip() or exc}"
+    except subprocess.TimeoutExpired as exc:
+        raise DeviceError(
+            f"adb {command} did not finish within {timeout:.0f}s; the device transport "
+            "may be wedged (try `adb reconnect`)."
         ) from exc
+    except subprocess.CalledProcessError as exc:
+        raise DeviceError(f"adb {command} failed: {exc.stderr.strip() or exc}") from exc
 
 
-def adb_out(args: list[str], *, check: bool = True) -> str:
-    return run_adb(args, check=check).stdout.strip()
-
-
-def discover_socket(package: str) -> tuple[str, int]:
-    """Find the app WebView's devtools unix socket and its pid.
-
-    Prefer the socket whose pid matches the running app (from /proc/net/unix);
-    fall back to constructing the name from ``pidof`` when the socket table is
-    unreadable (some devices restrict it).
-    """
-    pids = adb_out(["shell", "pidof", shlex.quote(package)]).split()
-    if not pids:
-        raise SystemExit(
-            f"{package} is not running on the device. Launch Obsidian, then retry.\n"
-            f"(adb shell am start -n {package}/.MainActivity)"
-        )
-
-    # Some devices restrict /proc/net/unix; tolerate a non-zero exit and fall
-    # back to the pidof-constructed socket name below instead of aborting.
-    unix_table = adb_out(["shell", "cat", "/proc/net/unix"], check=False)
-    sockets = {word.removeprefix("@") for word in unix_table.split()}
-    for pid in pids:
-        name = f"webview_devtools_remote_{pid}"
-        if name in sockets:
-            return name, int(pid)
-    if unix_table:
-        raise SystemExit(f"No WebView socket for {package} (PID {' '.join(pids)}).")
-    # /proc/net/unix unreadable: assume the first app pid owns the socket.
-    return f"webview_devtools_remote_{pids[0]}", int(pids[0])
-
-
-@contextlib.contextmanager
-def cdp_forward(port: int, package: str):
-    socket, pid = discover_socket(package)
-    run_adb(forward_command(port, socket))
-    try:
-        yield pid
-    finally:
-        run_adb(forward_remove_command(port), check=False)
+def open_device(args: argparse.Namespace) -> AndroidDevice:
+    """The one Android device this command targets."""
+    attached = parse_adb_devices(run_adb(["devices"]).stdout)
+    serial = choose_device(
+        requested_device(args, "OMD_DEVICE", "ANDROID_SERIAL"),
+        attached,
+        kind="Android device",
+        hint=DEVICE_HINT,
+    )
+    return AndroidDevice(
+        serial,
+        args.bundle,
+        port=args.port,
+        vault_root=getattr(args, "vault_root", prov.ANDROID_DEFAULT_ROOT),
+    )
 
 
 def cdp_targets(port: int) -> list[dict[str, Any]]:
@@ -170,7 +161,7 @@ def cdp_targets(port: int) -> list[dict[str, Any]]:
     try:
         return json.load(opener.open(f"http://localhost:{port}/json", timeout=10))
     except Exception as exc:
-        raise SystemExit(
+        raise DeviceError(
             f"Could not read the CDP target list on localhost:{port}: {exc}\n"
             "Is the WebView still alive? Re-run after confirming Obsidian is foregrounded."
         ) from exc
@@ -180,7 +171,7 @@ def discover_page_ws(port: int) -> tuple[str, str]:
     targets = cdp_targets(port)
     pages = [target for target in targets if target.get("type") == "page"]
     if not pages:
-        raise SystemExit(
+        raise DeviceError(
             f"No CDP 'page' target found. Targets: {[t.get('type') for t in targets]}"
         )
     return pages[0]["webSocketDebuggerUrl"], pages[0].get("url", "")
@@ -195,7 +186,11 @@ def _cdp_connect(ws_url: str) -> Any:
 
 
 async def ev(
-    port: int, expr: str, *, eval_timeout: float = 120.0, await_promise: bool = True
+    port: int,
+    expr: str,
+    *,
+    eval_timeout: float = EVAL_TIMEOUT,
+    await_promise: bool = True,
 ) -> Any:
     ws_url, _url = discover_page_ws(port)
     async with _cdp_connect(ws_url) as ws:
@@ -251,7 +246,7 @@ async def _receive(
         response = json.loads(await ws.recv())
         if events is not None and response.get("method") == "Runtime.consoleAPICalled":
             events.append(
-                format_cdp_console_event(response.get("params") or {}, _utc_now_iso())
+                format_cdp_console_event(response.get("params") or {}, utc_now_iso())
             )
         if request_id is not None and response.get("id") == request_id:
             if "error" in response:
@@ -292,12 +287,6 @@ def format_cdp_console_event(
     return event
 
 
-def _utc_now_iso() -> str:
-    from datetime import datetime
-
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
-
-
 async def capture_console_events(port: int, seconds: float) -> list[dict[str, Any]]:
     """Collect Runtime.consoleAPICalled events for a fixed window (omd logs analog)."""
     events: list[dict[str, Any]] = []
@@ -315,7 +304,7 @@ async def ev_with_console(
     port: int,
     expr: str,
     *,
-    eval_timeout: float = 120.0,
+    eval_timeout: float = EVAL_TIMEOUT,
     drain_seconds: float = 1.0,
     events: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
@@ -341,399 +330,311 @@ async def ev_with_console(
     return value, events
 
 
-def _transient_cdp_errors() -> tuple[type[BaseException], ...]:
-    """What a CDP read raises while Obsidian reloads; worth retrying."""
-    from websockets.exceptions import WebSocketException
+class AndroidPage:
+    """The WebView's CDP page behind a forwarded port; every call reconnects."""
 
-    return (
-        SystemExit,
-        TimeoutError,
-        RuntimeError,
-        OSError,
-        ConnectionError,
-        WebSocketException,
-    )
+    def __init__(self, port: int):
+        self.port = port
 
+    async def eval(
+        self,
+        expr: str,
+        *,
+        eval_timeout: float = EVAL_TIMEOUT,
+        await_promise: bool = True,
+    ) -> Any:
+        return await ev(
+            self.port, expr, eval_timeout=eval_timeout, await_promise=await_promise
+        )
 
-async def read_vault_name(port: int) -> str | None:
-    """Name of the open vault, or None once Obsidian settles with no vault open."""
-    deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
-    last = "no response"
-    while time.monotonic() < deadline:
-        try:
-            state = await ev(port, VAULT_STATE_JS, eval_timeout=10)
-            if state["settled"]:
-                return state["name"]
-            last = "Obsidian is still starting"
-        except _transient_cdp_errors() as exc:
-            last = str(exc).split("\n")[0]
-        await asyncio.sleep(RECONNECT_POLL_SECONDS)
-    raise SystemExit(
-        f"Obsidian did not finish starting within {VAULT_SWITCH_TIMEOUT:.0f}s ({last})."
-    )
+    async def probe(
+        self, expr: str, *, eval_timeout: float, console: list[dict[str, Any]]
+    ) -> Any:
+        value, _events = await ev_with_console(
+            self.port, expr, eval_timeout=eval_timeout, events=console
+        )
+        return value
+
+    async def capture(self, seconds: float) -> list[dict[str, Any]]:
+        return await capture_console_events(self.port, seconds)
 
 
-async def read_runtime_state(port: int, plugin: str | None) -> dict[str, Any]:
-    await read_vault_name(port)
-    plugin_expr = (
-        "null"
-        if not plugin
-        else f"""(() => {{
-        const id = {js(plugin)};
-        const p = app?.plugins?.plugins?.[id];
-        return {{
-            id,
-            manifestKnown: app?.plugins?.manifests?.[id] ?? null,
-            enabled: Array.from(app?.plugins?.enabledPlugins ?? []).includes(id),
-            instantiated: Boolean(p),
-            loadedVersion: p?.manifest?.version ?? null,
-        }};
-    }})()"""
-    )
-    return await ev(
-        port,
-        f"""(() => {{ const app = window.app; return {{
-        vaultOpen: Boolean(app),
-        vaultName: app?.vault?.getName?.() ?? null,
-        vaultBasePath: app?.vault?.adapter?.basePath ?? app?.vault?.adapter?.getBasePath?.() ?? null,
-        pluginsEnabled: Boolean(app?.plugins?.isEnabled?.()),
-        obsidianApiVersion: window.apiVersion ?? null,
-        installedPluginCount: Object.keys(app?.plugins?.plugins ?? {{}}).length,
-        enabledPluginCount: Array.from(app?.plugins?.enabledPlugins ?? []).length,
-        plugin: {plugin_expr},
-    }}; }})()""",
-    )
+# ---------- the device ----------
+class AndroidDevice:
+    """One adb serial: CDP for the page, adb shell/push for vault files."""
 
+    platform = "android"
 
-async def read_open_vault(port: int) -> tuple[str | None, str | None]:
-    """Name and recorded (localStorage) path of the vault Obsidian has open."""
-    from . import provision as prov
+    def __init__(
+        self,
+        serial: str,
+        bundle: str,
+        *,
+        port: int | None = None,
+        vault_root: str = prov.ANDROID_DEFAULT_ROOT,
+    ):
+        self.serial = serial
+        self.bundle = bundle
+        self.requested_port = port
+        self.vault_root = vault_root
+        self.port: int | None = None
 
-    name = await read_vault_name(port)
-    return name, await ev(port, prov.CURRENT_SELECTED_VAULT_JS, eval_timeout=10)
+    def run_adb(
+        self, args: list[str], *, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        return run_adb(["-s", self.serial, *args], check=check)
 
+    def adb_out(self, args: list[str], *, check: bool = True) -> str:
+        return self.run_adb(args, check=check).stdout.strip()
 
-async def wait_for_vault(port: int, expected_vault: str | None) -> str | None:
-    """Poll (reconnecting each time) until ``expected_vault`` is open; None means no vault."""
-    deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
-    attempts: list[str] = []
-    while time.monotonic() < deadline:
-        try:
-            state = await ev(port, VAULT_STATE_JS, eval_timeout=10)
-            if state["settled"] and state["name"] == expected_vault:
-                return expected_vault
-            attempts.append(
-                f"open vault is {state['name']!r}"
-                if state["settled"]
-                else "Obsidian is starting"
+    def discover_socket(self) -> tuple[str, int]:
+        """Find the app WebView's devtools unix socket and its pid.
+
+        Prefer the socket whose pid matches the running app (from /proc/net/unix);
+        fall back to constructing the name from ``pidof`` when the socket table is
+        unreadable (some devices restrict it).
+        """
+        pids = self.adb_out(["shell", "pidof", shlex.quote(self.bundle)]).split()
+        if not pids:
+            raise DeviceError(
+                f"{self.bundle} is not running on {self.serial}. Launch Obsidian, then retry.\n"
+                f"(adb -s {self.serial} shell am start -n {self.bundle}/.MainActivity)"
             )
-        except _transient_cdp_errors() as exc:
-            attempts.append(str(exc).split("\n")[0])
-        await asyncio.sleep(RECONNECT_POLL_SECONDS)
-    target = (
-        f"Vault {expected_vault!r} did not open"
-        if expected_vault
-        else "Obsidian did not close its vault"
-    )
-    raise SystemExit(
-        f"{target} within {VAULT_SWITCH_TIMEOUT:.0f}s.\n"
-        f"Attempts: {attempts[-5:]}\n"
-        "The app may be showing onboarding or the vault chooser - check the device screen."
-    )
 
+        # Some devices restrict /proc/net/unix; tolerate a non-zero exit and fall
+        # back to the pidof-constructed socket name below instead of aborting.
+        unix_table = self.adb_out(["shell", "cat", "/proc/net/unix"], check=False)
+        sockets = unix_socket_names(unix_table)
+        for pid in pids:
+            name = f"webview_devtools_remote_{pid}"
+            if name in sockets:
+                return name, int(pid)
+        if unix_table:
+            raise DeviceError(
+                f"No WebView socket for {self.bundle} (PID {' '.join(pids)})."
+            )
+        # /proc/net/unix unreadable: assume the first app pid owns the socket.
+        return f"webview_devtools_remote_{pids[0]}", int(pids[0])
 
-def grant_all_files_access(package: str) -> str:
-    """Allow Obsidian to open vaults in shared storage, reporting what changed.
+    @contextlib.asynccontextmanager
+    async def connect(self):
+        """Forward the WebView socket to a local port (ephemeral unless --port)."""
+        socket, pid = self.discover_socket()
+        output = self.adb_out(forward_command(self.requested_port or 0, socket))
+        try:
+            port = self.requested_port or int(output.splitlines()[-1])
+        except (ValueError, IndexError) as exc:
+            raise DeviceError(
+                f"adb did not report the forwarded CDP port: {output!r}"
+            ) from exc
+        self.port = port
+        try:
+            yield {"serial": self.serial, "pid": pid, "cdpPort": port}
+        finally:
+            self.port = None
+            self.run_adb(forward_remove_command(port), check=False)
 
-    Android 11+ gates /storage/emulated/0 behind All files access. Without it
-    Obsidian ignores the selected vault and stays on onboarding or the vault
-    chooser. Older Android has no such app-op; that reports "unavailable".
-    """
-    mode = adb_out(
-        ["shell", "appops", "get", "--uid", package, ALL_FILES_ACCESS_OP], check=False
-    )
-    if f"{ALL_FILES_ACCESS_OP}: allow" in mode:
-        return "already-granted"
-    granted = run_adb(
-        ["shell", "appops", "set", "--uid", package, ALL_FILES_ACCESS_OP, "allow"],
-        check=False,
-    )
-    return "granted" if granted.returncode == 0 else "unavailable"
+    @contextlib.asynccontextmanager
+    async def page(self, *, console: bool = False):
+        # Each CDP call carries its own Runtime events, so `console` needs no setup.
+        assert self.port is not None, "AndroidDevice.page() needs an active connect()"
+        yield AndroidPage(self.port)
 
+    def vault_identity(self, name: str | None, path: str | None) -> dict[str, Any]:
+        return {"vaultName": name, "selectedVaultPath": path}
 
-async def enable_plugin(port: int, plugin: str) -> dict[str, Any]:
-    # setEnable(true) first: Restricted Mode adds the id to the list but will not
-    # instantiate the plugin until community plugins are enabled.
-    result = await ev(
-        port,
-        f"""(async () => {{
-        const id = {js(plugin)};
-        try {{
-            if (app.plugins.setEnable) await app.plugins.setEnable(true);
-            await app.plugins.loadManifests();
-            if (app.plugins.plugins[id]) await app.plugins.disablePlugin(id);
-            await (app.plugins.enablePluginAndSave
-                ? app.plugins.enablePluginAndSave(id)
-                : app.plugins.enablePlugin(id));
-            return {{
-                enabled: Array.from(app.plugins.enabledPlugins ?? []).includes(id),
-                instantiated: Boolean(app.plugins.plugins[id]),
-                version: app.plugins.plugins[id]?.manifest?.version ?? null,
-            }};
-        }} catch (e) {{ return {{error: String((e && e.stack) || e)}}; }}
-    }})()""",
-    )
-    # Obsidian can resolve enablePluginAndSave even for a missing plugin.
-    result["ok"] = bool(result.get("enabled") and result.get("instantiated"))
-    return result
+    def vault_dir(self, vault_name: str) -> str:
+        return android_vault_dir(self.vault_root, vault_name)
+
+    def open_path(self, identity: dict[str, Any], vault_name: str) -> str:
+        return self.vault_dir(vault_name)
+
+    def vault_may_be_open(self, identity: dict[str, Any], vault_name: str) -> bool:
+        return prov.android_vault_matches(
+            identity.get("vaultName"),
+            identity.get("selectedVaultPath"),
+            vault_name,
+            self.vault_dir(vault_name),
+        )
+
+    async def grant_vault_access(self) -> dict[str, Any]:
+        """Allow Obsidian to open vaults in shared storage, reporting what changed.
+
+        Android 11+ gates /storage/emulated/0 behind All files access. Without it
+        Obsidian ignores the selected vault and stays on onboarding or the vault
+        chooser. Older Android has no such app-op; that reports "unavailable".
+        """
+        mode = self.adb_out(
+            ["shell", "appops", "get", "--uid", self.bundle, ALL_FILES_ACCESS_OP],
+            check=False,
+        )
+        if f"{ALL_FILES_ACCESS_OP}: allow" in mode:
+            return {"allFilesAccess": "already-granted"}
+        granted = self.run_adb(
+            [
+                "shell",
+                "appops",
+                "set",
+                "--uid",
+                self.bundle,
+                ALL_FILES_ACCESS_OP,
+                "allow",
+            ],
+            check=False,
+        )
+        return {
+            "allFilesAccess": "granted" if granted.returncode == 0 else "unavailable"
+        }
+
+    def canonical_vault_path(self, path: str) -> str:
+        """Resolve device aliases such as /sdcard using the device's filesystem."""
+        path = normalize_android_path(path)
+        return normalize_android_path(
+            self.adb_out(["shell", "realpath", shlex.quote(path)])
+        )
+
+    def existing_vault_files(self, vault_path: str) -> set[str]:
+        """Relpaths (POSIX, vault-relative) of files already present under the vault.
+
+        ``find`` exits non-zero when the vault does not exist yet; that is the normal
+        first-provision case, so tolerate it and report an empty set.
+        """
+        listing = self.adb_out(
+            ["shell", "find", shlex.quote(vault_path), "-type", "f"], check=False
+        )
+        relpaths: set[str] = set()
+        for line in listing.splitlines():
+            line = line.strip()
+            if line.startswith(vault_path + "/"):
+                relpaths.add(line[len(vault_path) + 1 :])
+        return relpaths
+
+    def write_device_file(self, device_path: str, content: bytes) -> None:
+        """Write bytes to an on-device path, creating parent dirs, via a temp + adb push."""
+        import tempfile
+
+        self.adb_out(
+            ["shell", "mkdir", "-p", shlex.quote(posixpath.dirname(device_path))]
+        )
+        with tempfile.NamedTemporaryFile() as tmp:
+            tmp.write(content)
+            tmp.flush()
+            self.run_adb(["push", tmp.name, device_path])
+
+    def push_plugin_files(self, plugin_dir: str, files: dict[str, str]) -> None:
+        """adb-push resolved plugin artifacts into an on-device plugin dir."""
+        self.adb_out(["shell", "mkdir", "-p", shlex.quote(plugin_dir)])
+        for name, path in files.items():
+            self.run_adb(["push", str(path), f"{plugin_dir}/{name}"])
+
+    async def provision_vault(
+        self,
+        vault_name: str,
+        plugin: str | None,
+        files: dict[str, str] | None,
+        data_seed: bytes | None,
+    ) -> dict[str, Any]:
+        """Skeleton + plugin artifacts over adb (adb push is not byte-verified)."""
+        vault_path = self.vault_dir(vault_name)
+        skeleton = prov.vault_skeleton(plugin, data_seed)
+        existing = self.existing_vault_files(vault_path)
+        to_write = prov.plan_writes(skeleton, existing)
+        for entry in to_write:
+            self.write_device_file(f"{vault_path}/{entry.relpath}", entry.content)
+
+        plugin_report: dict[str, Any] | None = None
+        if files and plugin is not None:
+            plugin_dir = f"{vault_path}/.obsidian/plugins/{plugin}"
+            self.push_plugin_files(plugin_dir, files)
+            plugin_report = {"pluginDir": plugin_dir, "files": sorted(files)}
+        return {
+            "vaultPath": vault_path,
+            "wrote": [entry.relpath for entry in to_write],
+            "skipped": sorted(existing - {entry.relpath for entry in to_write}),
+            "plugin": plugin_report,
+        }
+
+    async def remove_vault(self, vault_name: str) -> tuple[bool, list[str]]:
+        vault_path = shlex.quote(self.vault_dir(vault_name))
+        if not self.adb_out(["shell", "ls", "-d", vault_path], check=False):
+            return False, []
+        self.run_adb(["shell", "rm", "-rf", vault_path])
+        return True, []
 
 
 # ---------- commands ----------
-async def cmd_pages(args: argparse.Namespace) -> int:
-    with cdp_forward(args.port, args.bundle):
-        targets = cdp_targets(args.port)
+async def cmd_pages(device: AndroidDevice, args: argparse.Namespace) -> int:
+    async with device.connect() as evidence:
+        targets = cdp_targets(evidence["cdpPort"])
     if args.json:
-        print(json.dumps(targets, indent=2, ensure_ascii=False))
+        print_json(targets)
     else:
         for target in targets:
             print(target.get("type"), "|", (target.get("url", "") or "")[:70])
     return 0
 
 
-async def cmd_eval(args: argparse.Namespace) -> int:
-    from .probes import load_probe
+async def cmd_diagnose(device: AndroidDevice, args: argparse.Namespace) -> int:
+    async def runtime(page: Any, _identity: dict[str, Any]) -> dict[str, Any]:
+        return await read_runtime_state(page, args.plugin)
 
-    expr = load_probe(args.probe) if args.probe else args.expr
-    if expr is None:
-        if not sys.stdin.isatty():
-            expr = sys.stdin.read()
-        else:
-            raise SystemExit(
-                "Provide a JS expression, --probe <file|name>, or JavaScript on stdin."
-            )
-
-    with cdp_forward(args.port, args.bundle):
-        try:
-            result = await ev(
-                args.port,
-                expr,
-                eval_timeout=args.timeout,
-                await_promise=not args.no_await,
-            )
-        except TimeoutError as exc:
-            print(exc, file=sys.stderr)
-            return 1
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    if isinstance(result, dict) and result.get("ok") is False:
-        return 2
-    return 0
-
-
-async def cmd_diagnose(args: argparse.Namespace) -> int:
-    with cdp_forward(args.port, args.bundle) as pid:
-        state = await read_runtime_state(args.port, args.plugin)
-    print(
-        json.dumps(
-            {"pid": pid, "cdpPort": args.port, "runtime": state},
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
+    async with device.connect() as evidence:
+        state = await in_vault(device, runtime)
+    print_json({**evidence, "runtime": state})
     if not state.get("vaultOpen"):
         print(NO_VAULT_MESSAGE, file=sys.stderr)
     return 0
 
 
-async def cmd_reload(args: argparse.Namespace) -> int:
-    with cdp_forward(args.port, args.bundle):
-        vault_name = await read_vault_name(args.port)
-        if vault_name is None:
-            raise SystemExit(NO_VAULT_MESSAGE)
-        guard_real_vault(vault_name, args, "reload")
-        result = await enable_plugin(args.port, args.plugin)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 2 if result.get("ok") is False else 0
-
-
-async def cmd_deploy(args: argparse.Namespace) -> int:
-    from .ios import resolve_plugin_files  # same repo-path resolution as iOS
-
+async def cmd_deploy(device: AndroidDevice, args: argparse.Namespace) -> int:
     validate_segment(args.plugin, "Plugin ID")
     files = resolve_plugin_files(args)
     vault_path = normalize_android_path(args.vault_path)
     vault_name = posixpath.basename(vault_path)
-    guard_real_vault(vault_name, args, "deploy")
+    guard_real_vault(
+        vault_name, args, "deploy", reason="Android deploy has no backup/restore path"
+    )
 
-    with cdp_forward(args.port, args.bundle):
-        state_before = await read_runtime_state(args.port, args.plugin)
-        open_name = state_before.get("vaultName")
+    async def deploy(page: Any, identity: dict[str, Any]) -> dict[str, Any]:
+        state_before = await read_runtime_state(page, args.plugin)
+        open_name = identity["vaultName"]
         open_path = state_before.get("vaultBasePath")
         if (
             open_name != vault_name
             or not open_path
-            or canonical_vault_path(open_path) != canonical_vault_path(vault_path)
+            or device.canonical_vault_path(open_path)
+            != device.canonical_vault_path(vault_path)
         ):
-            raise SystemExit(
+            raise OmdError(
                 "Refusing to deploy: the open Android vault differs from --vault-path.\n"
                 f"--vault-path: {vault_path!r}\nOpen Obsidian vault: {open_name!r} ({open_path!r})\n"
                 "Open the target vault in Obsidian Android, then rerun deploy."
             )
-
         target = f"{vault_path}/.obsidian/plugins/{args.plugin}"
-        push_plugin_files(target, files)
+        device.push_plugin_files(target, files)
+        return {
+            "deployTarget": target,
+            "enable": await reload_plugin(page, args.plugin),
+            "runtimeAfter": await read_runtime_state(page, args.plugin),
+        }
 
-        enable = await enable_plugin(args.port, args.plugin)
-        runtime_after = await read_runtime_state(args.port, args.plugin)
-
-    report = {"deployTarget": target, "enable": enable, "runtimeAfter": runtime_after}
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    instantiated = (runtime_after.get("plugin") or {}).get("instantiated")
+    async with device.connect():
+        report = await in_vault(device, deploy)
+    print_json(report)
+    instantiated = (report["runtimeAfter"].get("plugin") or {}).get("instantiated")
     return 0 if instantiated else 2
 
 
-def canonical_vault_path(path: str) -> str:
-    """Resolve device aliases such as /sdcard using the device's filesystem."""
-    path = normalize_android_path(path)
-    return normalize_android_path(adb_out(["shell", "realpath", shlex.quote(path)]))
-
-
-def android_vault_dir(root: str, vault_name: str) -> str:
-    """Absolute on-device vault path from a parent root and a vault name."""
-    validate_segment(vault_name, "Vault name")
-    return normalize_android_path(f"{root}/{vault_name}")
-
-
-def existing_vault_files(vault_path: str) -> set[str]:
-    """Relpaths (POSIX, vault-relative) of files already present under the vault.
-
-    ``find`` exits non-zero when the vault does not exist yet; that is the normal
-    first-provision case, so tolerate it and report an empty set.
-    """
-    listing = adb_out(
-        ["shell", "find", shlex.quote(vault_path), "-type", "f"], check=False
-    )
-    relpaths: set[str] = set()
-    for line in listing.splitlines():
-        line = line.strip()
-        if line.startswith(vault_path + "/"):
-            relpaths.add(line[len(vault_path) + 1 :])
-    return relpaths
-
-
-def write_device_file(device_path: str, content: bytes) -> None:
-    """Write bytes to an on-device path, creating parent dirs, via a temp + adb push."""
-    import tempfile
-
-    adb_out(["shell", "mkdir", "-p", shlex.quote(posixpath.dirname(device_path))])
-    with tempfile.NamedTemporaryFile() as tmp:
-        tmp.write(content)
-        tmp.flush()
-        run_adb(["push", tmp.name, device_path])
-
-
-def push_plugin_files(plugin_dir: str, files: dict[str, str]) -> None:
-    """adb-push resolved plugin artifacts into an on-device plugin dir."""
-    adb_out(["shell", "mkdir", "-p", shlex.quote(plugin_dir)])
-    for name, path in files.items():
-        run_adb(["push", str(path), f"{plugin_dir}/{name}"])
-
-
-async def cmd_provision(args: argparse.Namespace) -> int:
-    from . import provision as prov
-
-    requested_name, vault_name_source = prov.resolve_vault_name(
-        args.vault, getattr(args, "plugin", None)
-    )
-    vault_path = android_vault_dir(args.vault_root, requested_name)
-    vault_name = posixpath.basename(vault_path)
-
-    if args.remove:
-        prov.guard_remove_vault(vault_name)
-        with cdp_forward(args.port, args.bundle):
-            open_name, open_path = await read_open_vault(args.port)
-        if prov.android_vault_matches(open_name, open_path, vault_name, vault_path):
-            prov.refuse_remove_open_vault(vault_name, open_path)
-        existed = bool(
-            adb_out(["shell", "ls", "-d", shlex.quote(vault_path)], check=False)
-        )
-        if existed:
-            run_adb(["shell", "rm", "-rf", shlex.quote(vault_path)])
-        print(
-            json.dumps(
-                {
-                    "action": "remove",
-                    "vaultPath": vault_path,
-                    "vaultName": vault_name,
-                    "vaultNameSource": vault_name_source,
-                    "removed": existed,
-                },
-                indent=2,
-            )
-        )
-        return 0
-
-    prov.guard_provision_vault(
-        vault_name, confirm_real=args.confirm_real_vault, test_vault=args.test_vault
-    )
-    files = resolve_plugin_files_for_provision(args)
-    data_seed = await prov.read_data_seed(args.data)
-
-    skeleton = prov.vault_skeleton(args.plugin, data_seed)
-    existing = existing_vault_files(vault_path)
-    to_write = prov.plan_writes(skeleton, existing)
-    for entry in to_write:
-        write_device_file(f"{vault_path}/{entry.relpath}", entry.content)
-
-    plugin_report: dict[str, Any] | None = None
-    if files:
-        plugin_dir = f"{vault_path}/.obsidian/plugins/{args.plugin}"
-        push_plugin_files(plugin_dir, files)
-        plugin_report = {"pluginDir": plugin_dir, "files": sorted(files)}
-
-    opened: dict[str, Any] | None = None
-    if args.open:
-        with cdp_forward(args.port, args.bundle):
-            opened = {"allFilesAccess": grant_all_files_access(args.bundle)}
-            opened |= await ev(
-                args.port,
-                prov.open_vault_js(vault_path, trust_plugins=bool(args.plugin)),
-            )
-            await wait_for_vault(args.port, vault_name)
-
-    report = {
-        "action": "provision",
-        "vaultPath": vault_path,
-        "vaultName": vault_name,
-        "vaultNameSource": vault_name_source,
-        "wrote": [entry.relpath for entry in to_write],
-        "skipped": sorted(existing - {entry.relpath for entry in to_write}),
-        "plugin": plugin_report,
-        "opened": opened,
-        "openVaultHint": prov.open_hint(args.open, args.plugin, "android"),
-    }
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0
-
-
-def resolve_plugin_files_for_provision(
-    args: argparse.Namespace,
-) -> dict[str, str] | None:
-    """Resolve plugin artifacts only when --plugin was passed; None otherwise."""
-    if not args.plugin:
-        return None
-    from .ios import resolve_plugin_files
-
-    return resolve_plugin_files(args)
-
-
-async def cmd_logs(args: argparse.Namespace) -> int:
-    run_adb(["logcat", "-c"], check=False)
+async def cmd_logs(device: AndroidDevice, args: argparse.Namespace) -> int:
+    device.run_adb(["logcat", "-c"], check=False)
     if not args.json:
         print(
             f"-- streaming Android logcat (Obsidian/WebView/crash lines) for {args.seconds}s --"
         )
     process = await asyncio.create_subprocess_exec(
         adb_bin(),
+        "-s",
+        device.serial,
         "logcat",
         "-v",
         "time",
@@ -769,10 +670,10 @@ async def cmd_logs(args: argparse.Namespace) -> int:
     return 0
 
 
-async def cmd_verify(args: argparse.Namespace) -> int:
-    from .verify import cmd_verify_android
+async def cmd_verify(device: AndroidDevice, args: argparse.Namespace) -> int:
+    from .verify import run_verify
 
-    return await cmd_verify_android(args)
+    return await run_verify(device, args)
 
 
 # ---------- dispatch ----------
@@ -796,4 +697,5 @@ def dispatch(args: argparse.Namespace) -> int:
         # Running it directly also lets KeyboardInterrupt reach its emulator
         # cleanup path instead of marooning work in an executor thread.
         return setup_from_args(args)
-    return asyncio.run(_COMMANDS[args.cmd](args))
+    device = open_device(args)
+    return asyncio.run(_COMMANDS[args.cmd](device, args))

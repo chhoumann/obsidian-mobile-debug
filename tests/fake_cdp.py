@@ -1,0 +1,88 @@
+"""Black-box Android fakes: a scripted ``adb`` executable and a CDP page server.
+
+Together they let a test run the real ``omd android ...`` CLI path - adb
+subprocesses, the port forward, HTTP target discovery and the CDP websocket -
+with only the device itself simulated.
+"""
+
+import contextlib
+import json
+import threading
+from http import HTTPStatus
+
+ADB_SCRIPT = """#!/bin/sh
+printf '%s\\n' "$*" >> "$OMD_FAKE_ADB_LOG"
+if [ "$1" = "devices" ]; then
+  printf 'List of devices attached\\n%b' "$OMD_FAKE_ADB_DEVICES"
+  exit 0
+fi
+[ "$1" = "-s" ] && shift 2
+case "$1 $2" in
+  "shell pidof") echo 4242 ;;
+  "shell cat") echo "0000: @webview_devtools_remote_4242" ;;
+  "forward tcp:0") echo "$OMD_FAKE_CDP_PORT" ;;
+  "logcat -v")
+    echo '12-15 22:48:57.877 I/Obsidian( 5032): "loaded"'
+    echo 'unrelated' ;;
+esac
+"""
+
+
+class FakeAdb:
+    def __init__(self, tmp_path, monkeypatch, devices=("emulator-5554",)):
+        self.path = tmp_path / "adb"
+        self.path.write_text(ADB_SCRIPT)
+        self.path.chmod(0o755)
+        self.log = tmp_path / "adb.log"
+        self.log.touch()
+        monkeypatch.setenv("ADB", str(self.path))
+        monkeypatch.setenv("OMD_FAKE_ADB_LOG", str(self.log))
+        monkeypatch.setenv("OMD_FAKE_CDP_PORT", "1")
+        for name in ("OMD_DEVICE", "ANDROID_SERIAL"):
+            monkeypatch.delenv(name, raising=False)
+        self.monkeypatch = monkeypatch
+        self.attach(*devices)
+
+    def attach(self, *serials):
+        self.monkeypatch.setenv(
+            "OMD_FAKE_ADB_DEVICES", "".join(f"{s}\\tdevice\\n" for s in serials)
+        )
+
+    def serve(self, port):
+        self.monkeypatch.setenv("OMD_FAKE_CDP_PORT", str(port))
+
+    @property
+    def calls(self):
+        return self.log.read_text().splitlines()
+
+
+@contextlib.contextmanager
+def cdp_server(evaluate):
+    """A CDP page whose Runtime.evaluate answers with ``evaluate(expression)``."""
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.server import serve
+
+    def process_request(connection, request):
+        if request.path == "/json":
+            url = f"ws://127.0.0.1:{connection.local_address[1]}/devtools/page/1"
+            page = {
+                "type": "page",
+                "url": "app://obsidian.md",
+                "webSocketDebuggerUrl": url,
+            }
+            return connection.respond(HTTPStatus.OK, json.dumps([page]))
+
+    def handler(ws):
+        with contextlib.suppress(ConnectionClosed):
+            for message in ws:
+                request = json.loads(message)
+                result = {}
+                if request["method"] == "Runtime.evaluate":
+                    value = evaluate(request["params"]["expression"])
+                    result = {"result": {"type": "object", "value": value}}
+                ws.send(json.dumps({"id": request["id"], "result": result}))
+
+    with serve(handler, "127.0.0.1", 0, process_request=process_request) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        yield server.socket.getsockname()[1]
+        server.shutdown()

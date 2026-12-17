@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
+from .errors import OmdError
+
 # Write guards accept these words. Whole-vault deletion is stricter.
 SAFE_VAULT_TOKENS = ("test", "scratch", "debug", "sandbox")
 
@@ -59,7 +61,7 @@ def validate_segment(value: str, label: str) -> None:
         or value in {".", ".."}
         or any(c in value for c in "/\\\0\r\n")
     ):
-        raise SystemExit(f"{label} must be a single path segment: {value!r}")
+        raise OmdError(f"{label} must be a single path segment: {value!r}")
 
 
 def resolve_vault_name(explicit: str | None, plugin_id: str | None) -> tuple[str, str]:
@@ -131,7 +133,7 @@ def guard_provision_vault(
     validate_segment(vault_name, "Vault name")
     if confirm_real or looks_like_test_vault(vault_name, test_vault):
         return
-    raise SystemExit(
+    raise OmdError(
         f"Refusing to provision vault {vault_name!r}: it does not look like a scratch vault "
         f"(name contains none of {SAFE_VAULT_TOKENS}). Provisioning writes an .obsidian "
         f"skeleton into it.\nRe-run with --confirm-real-vault to proceed, or choose a safe "
@@ -144,14 +146,14 @@ def guard_remove_vault(vault_name: str) -> None:
     validate_segment(vault_name, "Vault name")
     if vault_name == DEFAULT_VAULT or vault_name.endswith(f"-{DEFAULT_VAULT}"):
         return
-    raise SystemExit(
+    raise OmdError(
         f"Refusing to remove vault {vault_name!r}: removal is scratch-only. "
         f"Use {DEFAULT_VAULT!r} or a name ending in '-{DEFAULT_VAULT}'."
     )
 
 
 def refuse_remove_open_vault(vault_name: str, open_path: str | None) -> NoReturn:
-    raise SystemExit(
+    raise OmdError(
         f"Refusing --remove: Obsidian has the scratch vault {vault_name!r} open "
         f"({open_path}), so removing it would delete the vault Obsidian is in. "
         "Open another vault in Obsidian first."
@@ -410,7 +412,7 @@ def derive_sibling_vault_path(current_selected: str | None, vault_name: str) -> 
     Refuse in that case rather than reload Obsidian into an empty vault.
     """
     if not current_selected:
-        raise SystemExit(
+        raise OmdError(
             "Cannot derive the on-device vault path to open: no vault is currently selected "
             f"(localStorage {SELECTED_VAULT_KEY!r} is empty). Open any vault in the app once, "
             "then rerun with --open - or open the scratch vault by hand."
@@ -422,7 +424,7 @@ def derive_sibling_vault_path(current_selected: str | None, vault_name: str) -> 
     if APP_CONTAINER_MARKER not in current_selected or not parent.endswith(
         "/Documents"
     ):
-        raise SystemExit(
+        raise OmdError(
             f"Cannot open the scratch vault automatically: the vault currently open in Obsidian "
             f"is {classify_storage(current_selected)}-backed ({current_selected!r}), not in the "
             f"app's Documents container, so the provisioned vault at .../Documents/{vault_name} "

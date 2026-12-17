@@ -7,18 +7,21 @@ parser is pure argparse: it imports no transport, so ``omd --help``,
 ``omd ios --help`` and ``omd android --help`` run without a device connected or
 pymobiledevice3/adb installed. The platform module (which touches the device) is
 imported only when a command actually dispatches.
+
+Library code raises ``OmdError``; ``main`` maps it to exit code 1 and a
+message on stderr (a JSON object with ``--json``) in exactly one place.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 
 from . import __version__
 
 DEFAULT_BUNDLE = "md.obsidian"
-DEFAULT_CDP_PORT = 9333
 
 
 def _common_parent() -> argparse.ArgumentParser:
@@ -32,6 +35,15 @@ def _common_parent() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="emit machine-readable JSON where the command supports both forms",
+    )
+    return parent
+
+
+def _device_parent(kind: str) -> argparse.ArgumentParser:
+    parent = argparse.ArgumentParser(add_help=False)
+    parent.add_argument(
+        "--device",
+        help=f"{kind} to target (default: $OMD_DEVICE; required when several are attached)",
     )
     return parent
 
@@ -185,24 +197,25 @@ def build_parser() -> argparse.ArgumentParser:
         "ios", help="drive an iPhone WKWebView over USB (pymobiledevice3)"
     )
     ios_sub = ios.add_subparsers(dest="cmd", required=True)
+    ios_common = [common, _device_parent("iPhone UDID")]
 
     ios_sub.add_parser(
-        "pages", parents=[common], help="list inspectable pages/webviews"
+        "pages", parents=ios_common, help="list inspectable pages/webviews"
     )
 
     p = ios_sub.add_parser(
-        "eval", parents=[common], help="evaluate JS against the page"
+        "eval", parents=ios_common, help="evaluate JS against the page"
     )
     _add_eval_args(p)
 
     p = ios_sub.add_parser(
-        "command", parents=[common], help="run an Obsidian command by id"
+        "command", parents=ios_common, help="run an Obsidian command by id"
     )
     p.add_argument("command_id")
 
     p = ios_sub.add_parser(
         "diagnose",
-        parents=[common],
+        parents=ios_common,
         help="report runtime + (with --plugin) install state",
     )
     p.add_argument("--plugin", help="also report this plugin's install/enable state")
@@ -210,7 +223,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--vault", help="vault folder name on device (auto-detected if single)"
     )
 
-    p = ios_sub.add_parser("reload", parents=[common], help="disable + enable a plugin")
+    p = ios_sub.add_parser(
+        "reload", parents=ios_common, help="disable + enable a plugin"
+    )
     p.add_argument("--plugin", required=True)
     p.add_argument(
         "--confirm-real-vault",
@@ -222,7 +237,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p = ios_sub.add_parser(
-        "deploy", parents=[common], help="AFC-push a built plugin, back up, then reload"
+        "deploy",
+        parents=ios_common,
+        help="AFC-push a built plugin, back up, then reload",
     )
     _add_deploy_args(p)
     p.add_argument(
@@ -235,7 +252,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p = ios_sub.add_parser(
-        "restore", parents=[common], help="restore a pre-deploy plugin backup"
+        "restore", parents=ios_common, help="restore a pre-deploy plugin backup"
     )
     p.add_argument(
         "--backup", help="backup dir (defaults to the newest below OMD_BACKUP_DIR)"
@@ -253,20 +270,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = ios_sub.add_parser(
         "provision",
-        parents=[common],
+        parents=ios_common,
         help="create (or --remove) a scratch vault with an .obsidian skeleton",
     )
     _add_provision_args(p)
 
     p = ios_sub.add_parser(
         "verify",
-        parents=[common],
+        parents=ios_common,
         help="run the full plugin verification loop in a scratch vault",
     )
     _add_verify_args(p)
 
     p = ios_sub.add_parser(
-        "logs", parents=[common], help="stream console + uncaught errors"
+        "logs", parents=ios_common, help="stream console + uncaught errors"
     )
     p.add_argument("--seconds", type=int, default=60)
 
@@ -278,12 +295,11 @@ def build_parser() -> argparse.ArgumentParser:
     android = platforms.add_parser(
         "android", help="drive an Android WebView over adb + CDP"
     )
-    android_common = argparse.ArgumentParser(add_help=False)
+    android_common = _device_parent("adb serial")
     android_common.add_argument(
         "--port",
         type=int,
-        default=DEFAULT_CDP_PORT,
-        help=f"local TCP port for the CDP forward (default: {DEFAULT_CDP_PORT})",
+        help="local TCP port for the CDP forward (default: an ephemeral port adb picks)",
     )
     android_sub = android.add_subparsers(dest="cmd", required=True)
 
@@ -295,7 +311,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--api",
         type=int,
-        default=int(os.environ.get("API", "34")),
+        # A string default is converted (and reported) by argparse only when
+        # setup runs, so a non-integer ambient $API never breaks other commands.
+        default=os.environ.get("API", "34"),
         help="Android API level (default: 34)",
     )
     p.add_argument(
@@ -480,16 +498,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.platform == "ios":
-        from . import ios
+    from .errors import OmdError
 
-        return ios.dispatch(args)
-    if args.platform == "android":
+    args = build_parser().parse_args(argv)
+    try:
+        if args.platform == "ios":
+            from . import ios
+
+            return ios.dispatch(args)
         from . import android
 
         return android.dispatch(args)
-    return 1  # unreachable: subparsers are required
+    except (OmdError, TimeoutError) as exc:
+        message = str(exc) or f"{type(exc).__name__} (no details)"
+        if getattr(args, "json", False):
+            message = json.dumps({"ok": False, "error": message}, ensure_ascii=False)
+        print(message, file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":

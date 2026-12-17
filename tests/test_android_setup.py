@@ -777,3 +777,38 @@ def test_run_tolerates_output_that_is_not_utf8():
     )
     # Replacing, not dropping, keeps bytes on either side from fusing into a marker.
     assert result.stdout == "boot ok \ufffd WATCHDOG"
+
+
+def test_install_waits_for_the_exact_devtools_socket(monkeypatch, tmp_path):
+    # PID 123's socket name is a prefix of PID 1234's; only an exact name counts.
+    tables = iter(
+        [
+            "0000: @webview_devtools_remote_1234\n",
+            "0000: @webview_devtools_remote_1234\n0000: @webview_devtools_remote_123\n",
+        ]
+    )
+
+    def fake_adb_text(_adb, _serial, *args, **_kwargs):
+        if args[:2] == ("shell", "pidof"):
+            return "123"
+        if args[:2] == ("shell", "cat"):
+            return next(tables)
+        raise AssertionError(args)
+
+    monkeypatch.setattr(android_setup, "_adb", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(android_setup, "_adb_text", fake_adb_text)
+    monkeypatch.setattr(android_setup.time, "sleep", lambda _seconds: None)
+    assert android_setup.install_and_launch(
+        config(tmp_path), Path("adb"), Path("obsidian.apk")
+    ) == (123, "webview_devtools_remote_123")
+    assert next(tables, None) is None, "accepted another process's socket by prefix"
+
+
+def test_default_sdk_root_follows_the_omd_state_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(android_setup.platform, "system", lambda: "Linux")
+    environ = {"OMD_ANDROID_STATE_DIR": str(tmp_path / "state")}
+    assert android_setup.default_sdk_root(environ) == tmp_path / "state/android-sdk"
+    assert (
+        android_setup.default_sdk_root({}, state_dir=tmp_path / "explicit")
+        == tmp_path / "explicit/android-sdk"
+    )

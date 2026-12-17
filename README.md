@@ -81,8 +81,10 @@ never picks up a publish that hasn't had time to be vetted.
   `ADB=/path/to/adb`, then launch Obsidian with the vault you intend to touch.
 - To provision everything from scratch, run `omd android setup`. It installs an
   isolated Android SDK and AVD under the OMD cache, boots a headless emulator,
-  verifies and installs Obsidian, and waits for its CDP socket. The legacy
-  `./android_setup.sh` entry point is a wrapper around the same command.
+  verifies and installs Obsidian, and waits for its CDP socket. Set
+  `OMD_ANDROID_STATE_DIR` to relocate that state; the other Android commands
+  take `adb` from the same place. The legacy `./android_setup.sh` entry point
+  is a wrapper around the same command.
 - Java is the only extra host prerequisite for the official emulator backend.
   Hardware acceleration is detected automatically. A no-KVM Linux x86_64 VPS
   can instead use the digest-pinned ReDroid backend described below.
@@ -186,7 +188,11 @@ omd android eval --probe core_smoke
 ## Command reference
 
 `--bundle` defaults to `md.obsidian` on both platforms; pass it to target another
-WebView app. Android commands take `--port` (default `9333`) for the CDP forward.
+WebView app. Device commands take `--device` (iPhone UDID or adb serial, falling
+back to `$OMD_DEVICE`, then `$ANDROID_SERIAL` on Android); with several devices
+attached and none named, they exit 1 and list the attached devices instead of
+guessing. Android forwards CDP over an ephemeral local port per command (pin one
+with `--port`), so concurrent runs never collide.
 
 ### `omd ios <cmd>`
 
@@ -199,7 +205,7 @@ WebView app. Android commands take `--port` (default `9333`) for the CDP forward
 | `deploy --plugin <id> --repo <path>` | Back up, then AFC-push the build (`main.js` + `manifest.json`, plus `styles.css` if present) into the vault, then reload. |
 | `provision [--plugin <id> --repo <path>] [--open] [--remove]` | Create a scratch vault with an `.obsidian` skeleton (optionally deploy a plugin), open it, or tear it down. See [Provision](#provisioning-a-scratch-vault). |
 | `verify --plugin <id> --repo <path> [--probe <file\|name>]...` | The complete verification loop in one command. See [Verify](#the-verify-loop). |
-| `reload --plugin <id>` | disable -> enable the plugin. |
+| `reload --plugin <id>` | Run `setEnable(true)`, then disable and re-enable the plugin. Exits 2 if the plugin is disabled or has no instance. |
 | `logs [--seconds N]` | Stream console + uncaught errors. |
 | `restore [--backup <dir>]` | Restore a pre-deploy backup (newest by default). |
 | `backups` | List local pre-deploy backups. |
@@ -234,8 +240,8 @@ WebView app. Android commands take `--port` (default `9333`) for the CDP forward
    marker is written (iOS) so pjeby's Hot Reload can watch it.
 4. **Load + enable.** `app.plugins.loadManifests()` (so a newly-added manifest is
    registered), then disable -> `enablePluginAndSave` (falling back to
-   `enablePlugin`). On Android, `app.plugins.setEnable(true)` runs first because
-   Restricted Mode adds the id to the enabled list but won't instantiate the plugin.
+   `enablePlugin`). `app.plugins.setEnable(true)` runs first because Restricted
+   Mode adds the id to the enabled list but won't instantiate the plugin.
 5. **Verify.** The runtime state after deploy is printed; a non-instantiated plugin
    yields a non-zero exit code.
 
@@ -388,10 +394,11 @@ Set `OMD_BACKUP_DIR` to relocate the backup root.
 Everything prints JSON to stdout, and exit codes are meaningful:
 
 - **`0`** - success.
-- **`1`** - usage/connection/device error (the message names the fix).
+- **`1`** - usage/connection/device error. The message on stderr names the fix;
+  with `--json` it is a `{"ok": false, "error": "..."}` object.
 - **`2`** - the command ran but the result is a failure: an `eval`/probe that
-  returned `{ "ok": false, ... }`, or a `deploy` where the plugin didn't
-  instantiate.
+  returned `{ "ok": false, ... }`, or a `deploy`/`reload` where the plugin
+  didn't instantiate.
 
 So a probe doubles as a CI/agent gate:
 
@@ -455,8 +462,8 @@ uv run --locked --extra ios pytest -q
   `/sdcard/Android/data/md.obsidian/files/<vault>`; a `/sdcard/Documents/<vault>`
   scratch vault is easier to `adb push` into. Pass the absolute path via
   `--vault-path`.
-- **Don't grab port 9222.** Electron apps (Griply!) squat on it; `omd` defaults to
-  `9333`.
+- **Don't pin a well-known CDP port.** Electron apps (Griply!) squat on 9222;
+  `omd` lets adb pick a free port for each command instead.
 
 ### What the Android trace settled (2026-06)
 

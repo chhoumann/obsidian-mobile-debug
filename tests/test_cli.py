@@ -2,7 +2,7 @@
 
 import pytest
 
-from obsidian_mobile_debug.cli import DEFAULT_BUNDLE, DEFAULT_CDP_PORT, build_parser
+from obsidian_mobile_debug.cli import DEFAULT_BUNDLE, build_parser
 
 
 def parse(*argv):
@@ -52,7 +52,8 @@ def test_ios_deploy_flags():
 def test_android_defaults_and_port():
     args = parse("android", "eval", "1+1")
     assert args.platform == "android"
-    assert args.port == DEFAULT_CDP_PORT
+    assert args.port is None  # ephemeral: adb picks a free port per command
+    assert args.device is None
     assert args.no_await is False
     assert args.bundle == DEFAULT_BUNDLE
 
@@ -146,7 +147,7 @@ def test_android_provision_defaults_root():
     args = parse("android", "provision")
     assert args.vault is None
     assert args.vault_root == "/storage/emulated/0/Documents"
-    assert args.port == DEFAULT_CDP_PORT
+    assert args.port is None
 
 
 def test_android_provision_remove():

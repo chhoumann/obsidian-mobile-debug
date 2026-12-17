@@ -5,6 +5,7 @@ import json
 import pytest
 
 from obsidian_mobile_debug import provision as prov
+from obsidian_mobile_debug.errors import OmdError
 
 
 def _by_path(files):
@@ -92,7 +93,7 @@ def test_plan_writes_never_overwrites_existing_data_json():
 
 
 def test_guard_provision_blocks_real_vault():
-    with pytest.raises(SystemExit):
+    with pytest.raises(OmdError):
         prov.guard_provision_vault("notes", confirm_real=False, test_vault=None)
 
 
@@ -111,7 +112,7 @@ def test_guard_remove_allows_scratch_name():
 def test_guard_remove_blocks_real_vault_even_with_confirm():
     # Removal is scratch-only by design: there is no --confirm-real-vault override,
     # so guard_remove_vault has no bypass parameter at all.
-    with pytest.raises(SystemExit):
+    with pytest.raises(OmdError):
         prov.guard_remove_vault("notes")
 
 
@@ -131,14 +132,14 @@ def test_derive_sibling_vault_path_from_open_vault():
 
 
 def test_derive_sibling_vault_path_needs_an_open_vault():
-    with pytest.raises(SystemExit):
+    with pytest.raises(OmdError):
         prov.derive_sibling_vault_path(None, "omd-scratch")
 
 
 def test_derive_sibling_vault_path_refuses_external_vault():
     # An iCloud/external vault lives outside the app container, so the provisioned
     # /Documents/<vault> is not a sibling of it - --open must refuse, not reload empty.
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(OmdError) as exc:
         prov.derive_sibling_vault_path(
             "/private/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/Documents/Notes",
             "omd-scratch",
@@ -148,7 +149,7 @@ def test_derive_sibling_vault_path_refuses_external_vault():
 
 def test_derive_sibling_vault_path_refuses_non_documents_container_dir():
     # In-container but not directly under Documents: still not where AFC provisioned.
-    with pytest.raises(SystemExit):
+    with pytest.raises(OmdError):
         prov.derive_sibling_vault_path(
             "/var/mobile/Containers/Data/Application/UUID/Library/Vaults/Notes",
             "omd-scratch",
@@ -275,7 +276,7 @@ def test_afc_vault_corresponds_no_selection_is_false():
 def test_derive_sibling_error_names_storage_kind():
     import pytest as _pytest
 
-    with _pytest.raises(SystemExit) as excinfo:
+    with _pytest.raises(OmdError) as excinfo:
         prov.derive_sibling_vault_path(ICLOUD_PATH, "omd-scratch")
     assert "icloud-backed" in str(excinfo.value)
 
@@ -355,12 +356,14 @@ def test_afc_vault_corresponds_trailing_slash_tolerated():
 
 @pytest.mark.parametrize("name", ["Latest", "Contest", "debugging", "sandboxed"])
 def test_substrings_cannot_unlock_writes(name):
-    from obsidian_mobile_debug import android, ios
+    import argparse
 
-    for module in (prov, android, ios):
-        assert not module.looks_like_test_vault(name), (
-            f"{name} unlocked {module.__name__}"
-        )
+    from obsidian_mobile_debug.device import guard_real_vault
+
+    assert not prov.looks_like_test_vault(name)
+    args = argparse.Namespace(confirm_real_vault=False, test_vault=None)
+    with pytest.raises(OmdError):
+        guard_real_vault(name, args, "deploy")
 
 
 @pytest.mark.parametrize(
@@ -368,7 +371,7 @@ def test_substrings_cannot_unlock_writes(name):
     ["Latest", "test", "my-debug", "scratch-notes", "../omd-scratch", "a/omd-scratch"],
 )
 def test_deletion_requires_omd_scratch_identity(name):
-    with pytest.raises(SystemExit):
+    with pytest.raises(OmdError):
         prov.guard_remove_vault(name)
 
 
@@ -376,7 +379,7 @@ def test_deletion_requires_omd_scratch_identity(name):
     "bad", ["", ".", "..", "../test", "a/b", "a\\b", "test\x00bad"]
 )
 def test_vault_and_plugin_are_single_path_segments(bad):
-    with pytest.raises(SystemExit):
+    with pytest.raises(OmdError):
         prov.resolve_vault_name(bad, "plugin")
-    with pytest.raises(SystemExit):
+    with pytest.raises(OmdError):
         prov.resolve_vault_name("omd-scratch", bad)
