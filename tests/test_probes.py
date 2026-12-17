@@ -3,6 +3,7 @@
 import pytest
 
 from obsidian_mobile_debug import probes
+from obsidian_mobile_debug.errors import OmdError
 
 
 def test_bundled_core_smoke_is_available():
@@ -37,6 +38,6 @@ def test_filesystem_path_wins_over_bundled_name(tmp_path):
 
 
 def test_unknown_probe_raises_with_hint():
-    with pytest.raises(SystemExit) as excinfo:
+    with pytest.raises(OmdError) as excinfo:
         probes.resolve_probe_path("does_not_exist")
     assert "core_smoke" in str(excinfo.value)

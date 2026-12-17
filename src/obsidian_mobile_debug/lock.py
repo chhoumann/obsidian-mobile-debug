@@ -28,6 +28,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .errors import OmdError
+
 
 def _safe_segment(value: str) -> str:
     import re
@@ -90,7 +92,7 @@ def contention_message(device_id: str, bundle: str, owner: dict[str, Any]) -> st
 def inspector_lock(device_id: str, bundle: str):
     """Hold the per-device/bundle inspector lock for the duration of the block.
 
-    Raises ``SystemExit`` (non-zero) immediately when another live process
+    Raises ``OmdError`` immediately when another live process
     holds it, reporting that owner's pid, command, and start time.
     """
     import fcntl
@@ -102,7 +104,7 @@ def inspector_lock(device_id: str, bundle: str):
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise SystemExit(
+            raise OmdError(
                 contention_message(device_id, bundle, _read_owner(fd))
             ) from None
         os.ftruncate(fd, 0)

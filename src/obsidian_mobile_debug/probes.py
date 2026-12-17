@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .errors import OmdError
+
 BUNDLED_PROBES_DIR = Path(__file__).resolve().parent / "probes"
 
 
@@ -34,7 +36,7 @@ def resolve_probe_path(probe: str) -> Path:
         return bundled
 
     available = ", ".join(bundled_probe_names()) or "(none)"
-    raise SystemExit(
+    raise OmdError(
         f"Probe {probe!r} not found. Pass a path to a .js file, or one of the "
         f"bundled probes: {available}"
     )

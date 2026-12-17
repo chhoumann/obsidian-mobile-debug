@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .errors import OmdError
+
 COMMANDLINE_TOOLS_VERSION = "23.0"
 COMMANDLINE_TOOLS_REVISION = "16111833"
 COMMANDLINE_TOOLS_SHA1 = {
@@ -74,7 +76,7 @@ ALLOWED_DOWNLOAD_HOSTS = {
 }
 
 
-class SetupError(RuntimeError):
+class SetupError(OmdError):
     """A setup failure with a user-actionable message."""
 
 
@@ -142,17 +144,22 @@ class SetupConfig:
 
 
 def _default_state_dir(environ: Mapping[str, str] = os.environ) -> Path:
+    if environ.get("OMD_ANDROID_STATE_DIR"):
+        return Path(environ["OMD_ANDROID_STATE_DIR"]).expanduser()
     cache = Path(environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return cache / "obsidian-mobile-debug"
 
 
-def default_sdk_root(environ: Mapping[str, str] = os.environ) -> Path:
+def default_sdk_root(
+    environ: Mapping[str, str] = os.environ, state_dir: Path | None = None
+) -> Path:
+    """The SDK setup installs and the runtime commands take adb from."""
     if environ.get("ANDROID_SDK_ROOT"):
         return Path(environ["ANDROID_SDK_ROOT"]).expanduser()
     homebrew = Path("/opt/homebrew/share/android-commandlinetools")
     if platform.system() == "Darwin" and homebrew.exists():
         return homebrew
-    return _default_state_dir(environ) / "android-sdk"
+    return (state_dir or _default_state_dir(environ)) / "android-sdk"
 
 
 def config_from_args(args: Any) -> SetupConfig:
@@ -204,7 +211,11 @@ def config_from_args(args: Any) -> SetupConfig:
     state_dir = (
         Path(args.state_dir).expanduser() if args.state_dir else _default_state_dir()
     )
-    sdk_root = Path(args.sdk_root).expanduser() if args.sdk_root else default_sdk_root()
+    sdk_root = (
+        Path(args.sdk_root).expanduser()
+        if args.sdk_root
+        else default_sdk_root(state_dir=state_dir)
+    )
     android_home = (
         Path(args.android_home).expanduser()
         if args.android_home
@@ -1204,6 +1215,8 @@ def install_and_launch(
     adb: Path,
     apk: Path,
 ) -> tuple[int, str]:
+    from .android import unix_socket_names
+
     _adb(adb, config.serial, "install", "-r", str(apk), timeout=900)
     _adb(adb, config.serial, "logcat", "-c", check=False, timeout=30)
     _adb(
@@ -1233,7 +1246,7 @@ def install_and_launch(
                 timeout=30,
             )
             socket = f"webview_devtools_remote_{pid}"
-            if socket in sockets:
+            if socket in unix_socket_names(sockets):
                 return pid, socket
         time.sleep(5)
     raise SetupError(
@@ -1379,7 +1392,7 @@ def verify_cdp_runtime(
                 target, target_url = discover_page_ws(port)
                 first = asyncio.run(ev(port, "1+1", eval_timeout=300))
                 target_after_first, _url = discover_page_ws(port)
-            except (Exception, SystemExit):  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 _assert_cdp_health(config, adb, app_pid)
                 transitions += 1
                 time.sleep(10)
@@ -1403,7 +1416,7 @@ def verify_cdp_runtime(
                     continue
                 second = asyncio.run(ev(port, "1+1", eval_timeout=300))
                 target_after_second, _url = discover_page_ws(port)
-            except (Exception, SystemExit):  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 _assert_cdp_health(config, adb, app_pid)
                 transitions += 1
                 time.sleep(10)
@@ -1628,7 +1641,5 @@ def setup_from_args(args: Any) -> int:
             file=sys.stderr,
         )
         return 130
-    except SetupError as exc:
-        raise SystemExit(str(exc)) from exc
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0

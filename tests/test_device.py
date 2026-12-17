@@ -1,0 +1,95 @@
+"""The shared logic over ``Device``: waiting out reloads and enabling plugins."""
+
+import asyncio
+
+import pytest
+from fake_phone import SCRATCH, FakeAndroid, FakePage, FakePhone
+
+from obsidian_mobile_debug import android, device
+from obsidian_mobile_debug.errors import DeviceError, OmdError
+
+
+class FlakyPhone(FakePhone):
+    """Raises the queued exceptions from page reads before answering normally."""
+
+    def __init__(self, failures):
+        super().__init__(f"/storage/emulated/0/Documents/{SCRATCH}", set())
+        self.failures = list(failures)
+
+    def ev(self, expr):
+        if self.failures:
+            raise self.failures.pop(0)
+        return super().ev(expr)
+
+
+def wait_for_scratch(phone, monkeypatch):
+    monkeypatch.setattr(device, "RECONNECT_POLL_SECONDS", 0)
+    fake = FakeAndroid(phone)
+
+    async def run():
+        async with fake.connect():
+            return await device.in_vault(fake, _name, expected=SCRATCH)
+
+    return asyncio.run(run())
+
+
+async def _name(_page, identity):
+    return identity["vaultName"]
+
+
+def test_vault_wait_retries_a_websocket_closed_by_the_reload(monkeypatch):
+    from websockets.exceptions import ConnectionClosedError
+
+    phone = FlakyPhone(
+        [
+            ConnectionClosedError(None, None),
+            DeviceError("No CDP 'page' target found."),
+            RuntimeError("ReferenceError: app is not defined"),
+        ]
+    )
+    assert wait_for_scratch(phone, monkeypatch) == SCRATCH
+    assert not phone.failures
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [SystemExit(1), KeyboardInterrupt(), OmdError("Another OMD process owns the lock")],
+)
+def test_vault_wait_never_swallows_an_exit_or_a_refusal(monkeypatch, stop):
+    phone = FlakyPhone([stop])
+    with pytest.raises(type(stop)):
+        wait_for_scratch(phone, monkeypatch)
+
+
+def test_vault_wait_names_the_attempts_when_it_gives_up(monkeypatch):
+    monkeypatch.setattr(device, "VAULT_SWITCH_TIMEOUT", 0)
+    phone = FakePhone("/storage/emulated/0/Documents/notes", set())
+    with pytest.raises(DeviceError, match=f"Vault '{SCRATCH}' did not open") as excinfo:
+        wait_for_scratch(phone, monkeypatch)
+    assert "open vault is 'notes'" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    ("result", "ok"),
+    [
+        ({"enabled": True, "instantiated": True}, True),
+        ({"enabled": True, "instantiated": False}, False),
+        ({"enabled": False, "instantiated": True}, False),
+        ({"error": "Error: boom"}, False),
+    ],
+)
+def test_reload_plugin_is_ok_only_when_enabled_and_instantiated(result, ok):
+    class Page(FakePage):
+        async def eval(self, expr, **_kwargs):
+            return result
+
+    assert asyncio.run(device.reload_plugin(Page(None), "quickadd"))["ok"] is ok
+
+
+def test_wedged_adb_fails_instead_of_hanging(monkeypatch, tmp_path):
+    adb = tmp_path / "adb"
+    adb.write_text("#!/bin/sh\nexec sleep 30\n")
+    adb.chmod(0o755)
+    monkeypatch.setenv("ADB", str(adb))
+    with pytest.raises(DeviceError, match="did not finish within 0s"):
+        android.run_adb(["devices"], timeout=0.2)

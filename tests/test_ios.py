@@ -1,13 +1,17 @@
 """iOS pure helpers: backup path derivation, vault guards, file resolution."""
 
 import argparse
+import json
 from pathlib import Path
 
 import pytest
-from fake_phone import IOS_SCRATCH_DIR, SCRATCH, FakePhone, fake_ios, outcome
+from fake_phone import IOS_SCRATCH_DIR, SCRATCH, FakeIOS, FakePhone, outcome
 
-from obsidian_mobile_debug import ios
+from obsidian_mobile_debug import device, ios
+from obsidian_mobile_debug import provision as prov
 from obsidian_mobile_debug.cli import build_parser
+from obsidian_mobile_debug.commands import cmd_provision
+from obsidian_mobile_debug.errors import DeviceError, OmdError
 
 
 def test_backup_root_env_override(monkeypatch, tmp_path):
@@ -40,27 +44,27 @@ def test_plugin_dir_for():
 
 
 def test_looks_like_test_vault():
-    assert ios.looks_like_test_vault("ScratchVault")
-    assert not ios.looks_like_test_vault("notes")
-    assert ios.looks_like_test_vault("notes", expected="notes")
+    assert prov.looks_like_test_vault("ScratchVault")
+    assert not prov.looks_like_test_vault("notes")
+    assert prov.looks_like_test_vault("notes", expected="notes")
 
 
 def test_guard_real_vault_blocks_real():
     args = argparse.Namespace(confirm_real_vault=False, test_vault=None)
-    with pytest.raises(SystemExit):
-        ios.guard_real_vault("notes", args, "deploy")
+    with pytest.raises(OmdError):
+        device.guard_real_vault("notes", args, "deploy")
 
 
 def test_guard_real_vault_allows_flag():
     args = argparse.Namespace(confirm_real_vault=True, test_vault=None)
-    ios.guard_real_vault("notes", args, "deploy")  # no raise
+    device.guard_real_vault("notes", args, "deploy")  # no raise
 
 
 def test_resolve_plugin_files_from_repo(tmp_path):
     (tmp_path / "main.js").write_text("//", encoding="utf-8")
     (tmp_path / "manifest.json").write_text("{}", encoding="utf-8")
     args = argparse.Namespace(main=None, manifest=None, styles=None, repo=str(tmp_path))
-    files = ios.resolve_plugin_files(args)
+    files = device.resolve_plugin_files(args)
     assert set(files) == {"main.js", "manifest.json"}
 
 
@@ -69,7 +73,7 @@ def test_resolve_plugin_files_includes_styles(tmp_path):
     (tmp_path / "manifest.json").write_text("{}", encoding="utf-8")
     (tmp_path / "styles.css").write_text("/* */", encoding="utf-8")
     args = argparse.Namespace(main=None, manifest=None, styles=None, repo=str(tmp_path))
-    assert "styles.css" in ios.resolve_plugin_files(args)
+    assert "styles.css" in device.resolve_plugin_files(args)
 
 
 def test_resolve_plugin_files_from_build_subdir(tmp_path):
@@ -77,14 +81,14 @@ def test_resolve_plugin_files_from_build_subdir(tmp_path):
     (tmp_path / "build" / "main.js").write_text("//", encoding="utf-8")
     (tmp_path / "manifest.json").write_text("{}", encoding="utf-8")
     args = argparse.Namespace(main=None, manifest=None, styles=None, repo=str(tmp_path))
-    files = ios.resolve_plugin_files(args)
+    files = device.resolve_plugin_files(args)
     assert files["main.js"].endswith("build/main.js")
 
 
 def test_resolve_plugin_files_needs_repo_or_main():
     args = argparse.Namespace(main=None, manifest=None, styles=None, repo=None)
-    with pytest.raises(SystemExit):
-        ios.resolve_plugin_files(args)
+    with pytest.raises(OmdError):
+        device.resolve_plugin_files(args)
 
 
 class _FakeApp:
@@ -129,8 +133,8 @@ def test_guard_real_vault_includes_identity_when_available():
         "notes",
         "/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/Documents/notes",
     )
-    with pytest.raises(SystemExit) as excinfo:
-        ios.guard_real_vault("notes", args, "deploy", identity)
+    with pytest.raises(OmdError) as excinfo:
+        device.guard_real_vault("notes", args, "deploy", identity)
     message = str(excinfo.value)
     assert "Vault identity:" in message
     assert "icloud" in message
@@ -141,34 +145,31 @@ def test_cmd_provision_remove_deletes_scratch_while_another_vault_is_open(
     monkeypatch, capsys
 ):
     phone = FakePhone("documents/notes", {"/Documents/notes", IOS_SCRATCH_DIR})
-    fake_ios(monkeypatch, phone)
     args = build_parser().parse_args(
         ["ios", "provision", "--remove", "--vault", SCRATCH]
     )
-    assert outcome(ios.cmd_provision(object(), args)) == 0
+    assert outcome(cmd_provision(FakeIOS(phone), args)) == 0
     assert phone.dirs == {"/Documents/notes"}
 
 
-def test_cmd_provision_remove_refuses_the_open_vault(monkeypatch):
+def test_cmd_provision_remove_refuses_the_open_vault():
     phone = FakePhone(f"documents/{SCRATCH}", {IOS_SCRATCH_DIR})
-    fake_ios(monkeypatch, phone)
     args = build_parser().parse_args(
         ["ios", "provision", "--remove", "--vault", SCRATCH]
     )
-    result = outcome(ios.cmd_provision(object(), args))
+    result = outcome(cmd_provision(FakeIOS(phone), args))
     assert IOS_SCRATCH_DIR in phone.dirs
-    assert isinstance(result, SystemExit) and "Open another vault" in str(result)
+    assert isinstance(result, OmdError) and "Open another vault" in str(result)
 
 
-def test_cmd_provision_remove_refuses_name_match_without_recorded_path(monkeypatch):
+def test_cmd_provision_remove_refuses_name_match_without_recorded_path():
     phone = FakePhone(None, {IOS_SCRATCH_DIR}, loaded=SCRATCH)
-    fake_ios(monkeypatch, phone)
     args = build_parser().parse_args(
         ["ios", "provision", "--remove", "--vault", SCRATCH]
     )
-    result = outcome(ios.cmd_provision(object(), args))
+    result = outcome(cmd_provision(FakeIOS(phone), args))
     assert IOS_SCRATCH_DIR in phone.dirs
-    assert isinstance(result, SystemExit) and "Open another vault" in str(result)
+    assert isinstance(result, OmdError) and "Open another vault" in str(result)
 
 
 def test_slow_inspector_poll_counts_towards_eval_deadline():
@@ -188,5 +189,114 @@ def test_missing_ios_dependency_explains_extra(monkeypatch):
     import sys
 
     monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", None)
-    with pytest.raises(SystemExit, match="--extra ios"):
+    with pytest.raises(OmdError, match="--extra ios"):
         ios.dispatch(build_parser().parse_args(["ios", "pages"]))
+
+
+def test_cmd_provision_open_switches_into_a_sibling_scratch_vault(capsys, tmp_path):
+    (tmp_path / "main.js").write_text("// plugin")
+    (tmp_path / "manifest.json").write_text("{}")
+    phone = FakePhone("documents/notes", {"/Documents/notes"})
+    args = build_parser().parse_args(
+        ["ios", "provision", "--plugin", "quickadd", "--repo", str(tmp_path), "--open"]
+    )
+    assert outcome(cmd_provision(FakeIOS(phone), args)) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert phone.selected == f"documents/{SCRATCH}"
+    assert report["opened"]["opened"] == phone.selected
+    assert report["storageKind"] == "app-container"
+    assert all(entry["ok"] for entry in report["plugin"]["pushed"].values())
+    assert phone.files[f"{IOS_SCRATCH_DIR}/.obsidian/plugins/quickadd/main.js"]
+
+
+def test_device_policy_uses_the_app_container_sibling():
+    phone_device = FakeIOS(FakePhone(None, set()))
+    identity = phone_device.vault_identity("notes", "documents/notes")
+    assert phone_device.vault_dir(SCRATCH) == IOS_SCRATCH_DIR
+    assert phone_device.open_path(identity, SCRATCH) == f"documents/{SCRATCH}"
+    assert phone_device.vault_may_be_open(
+        phone_device.vault_identity(SCRATCH, f"documents/{SCRATCH}"), SCRATCH
+    )
+    with pytest.raises(OmdError, match="icloud"):
+        phone_device.open_path(
+            phone_device.vault_identity(
+                "notes", "/var/mobile/Library/Mobile Documents/iCloud~md~obsidian/notes"
+            ),
+            SCRATCH,
+        )
+
+
+def test_bounded_afc_fails_a_wedged_request(monkeypatch):
+    import asyncio
+    import functools
+
+    def path_checked(method):
+        # pymobiledevice3 decorates its AFC methods: they are not coroutine
+        # functions, but calling one returns a coroutine or async generator.
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            return method(self, *args, **kwargs)
+
+        return wrapper
+
+    class Wedged:
+        @path_checked
+        async def get_file_contents(self, path):
+            await asyncio.sleep(10)
+
+        @path_checked
+        async def walk(self, path):
+            yield path, [], []
+            await asyncio.sleep(10)
+            yield path, [], []
+
+    monkeypatch.setattr(ios, "TRANSPORT_TIMEOUT", 0.01)
+    afc = ios.BoundedAFC(Wedged())
+    with pytest.raises(DeviceError, match="AFC get_file_contents got no reply"):
+        asyncio.run(afc.get_file_contents("/Documents/x"))
+
+    async def drain():
+        return [entry async for entry in afc.walk("/Documents")]
+
+    with pytest.raises(DeviceError, match="AFC walk got no reply"):
+        asyncio.run(drain())
+
+
+def test_ios_device_selection_refuses_to_guess(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    attached = [types.SimpleNamespace(serial=udid) for udid in ("AAA", "BBB", "AAA")]
+    connected = []
+
+    async def list_devices():
+        return attached
+
+    async def create_using_usbmux(serial):
+        connected.append(serial)
+        return types.SimpleNamespace(udid=serial)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pymobiledevice3.lockdown",
+        types.SimpleNamespace(create_using_usbmux=create_using_usbmux),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "pymobiledevice3.usbmux",
+        types.SimpleNamespace(list_devices=list_devices),
+    )
+    monkeypatch.delenv("OMD_DEVICE", raising=False)
+    args = build_parser().parse_args(["ios", "pages"])
+    with pytest.raises(OmdError, match="2 iPhones are attached: AAA, BBB") as excinfo:
+        asyncio.run(ios.open_device(args))
+    assert "--device" in str(excinfo.value)
+    assert connected == []
+
+    args = build_parser().parse_args(["ios", "pages", "--device", "BBB"])
+    assert asyncio.run(ios.open_device(args)).id == "BBB"
+    monkeypatch.setenv("OMD_DEVICE", "AAA")
+    args = build_parser().parse_args(["ios", "pages"])
+    assert asyncio.run(ios.open_device(args)).id == "AAA"
+    assert connected == ["BBB", "AAA"]

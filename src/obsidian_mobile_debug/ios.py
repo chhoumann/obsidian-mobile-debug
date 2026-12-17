@@ -7,12 +7,15 @@ Two USB channels via pymobiledevice3 do everything:
 - AFC / house_arrest   -> read and write files in the app's documents container
   (the vault lives at ``/Documents/<vault>/``), used to push a plugin build.
 
-Nothing here is hardcoded to a specific plugin; pass ``--plugin`` / ``--repo``.
+``IOSDevice`` wraps both behind the shared ``Device`` interface. Nothing here
+is hardcoded to a specific plugin; pass ``--plugin`` / ``--repo``.
 
 pymobiledevice3 is imported lazily inside the connection helpers so argument
 parsing and ``--help`` work without a device connected or the transport
-installed. Broad ``except`` blocks that re-raise ``SystemExit`` with a concrete
-next step are intentional: device errors are opaque and the hint is the value.
+installed. Broad ``except`` blocks that re-raise a ``DeviceError`` with a
+concrete next step are intentional: device errors are opaque and the hint is
+the value. Every usbmux request is bounded by ``TRANSPORT_TIMEOUT``, so a
+wedged transport fails instead of hanging the command.
 """
 
 from __future__ import annotations
@@ -22,30 +25,51 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import inspect
 import json
 import logging
 import os
 import posixpath
 import re
-import sys
+from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 from uuid import uuid4
 
-from .provision import SAFE_VAULT_TOKENS, looks_like_test_vault, validate_segment
+from . import provision as prov
+from .commands import cmd_eval, cmd_provision, cmd_reload, print_json
+from .device import (
+    EVAL_TIMEOUT,
+    choose_device,
+    guard_real_vault,
+    in_vault,
+    js,
+    read_runtime_state,
+    reload_plugin,
+    requested_device,
+    resolve_plugin_files,
+    utc_now_iso,
+)
+from .errors import DeviceError, OmdError
+from .provision import validate_segment
 
 DEFAULT_BUNDLE = "md.obsidian"
 RESULT_TOKEN = "__omd_r"
 SOURCE_TOKEN = "__omd_src"
 EVAL_CHUNK_SIZE = 768
+# One usbmux request: a lockdown/inspector handshake (which may wait on the
+# Trust prompt) or one AFC transfer of plugin-sized files. Those finish in
+# seconds over USB; no reply within a minute means the transport is wedged.
+TRANSPORT_TIMEOUT = 60.0
+DEVICE_HINT = (
+    "Unlock the phone, trust this computer, and confirm it is connected over USB."
+)
+
+T = TypeVar("T")
 
 
 # ---------- pure helpers (no device, safe to import/unit-test) ----------
-def js(value: str) -> str:
-    return json.dumps(value)
-
-
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -72,66 +96,11 @@ def backup_dir_for(device_id: str, vault_name: str, plugin: str, stamp: str) -> 
     )
 
 
-def guard_real_vault(
-    vault_name: str,
-    args: argparse.Namespace,
-    operation: str,
-    identity: dict[str, Any] | None = None,
-) -> None:
-    if getattr(args, "confirm_real_vault", False):
-        return
-    if looks_like_test_vault(vault_name, getattr(args, "test_vault", None)):
-        return
-    identity_line = ""
-    if identity is not None:
-        from .provision import describe_vault_identity
-
-        identity_line = f"\nVault identity: {describe_vault_identity(identity)}"
-    raise SystemExit(
-        f"Refusing to {operation} against vault {vault_name!r}: it does not look like a test "
-        f"vault (name contains none of {SAFE_VAULT_TOKENS}) and this touches a real Obsidian "
-        f"vault.{identity_line}\nRe-run with --confirm-real-vault to proceed, or --test-vault "
-        f"{vault_name!r} to whitelist this name."
-    )
-
-
-def resolve_plugin_files(args: argparse.Namespace) -> dict[str, str]:
-    """Map on-device filename -> local path. styles.css is included only if present."""
-    if args.main:
-        main = args.main
-    elif args.repo:
-        root = os.path.expanduser(args.repo)
-        main = os.path.join(root, "main.js")
-        if not os.path.exists(main):
-            main = os.path.join(root, "build", "main.js")
-    else:
-        raise SystemExit("deploy needs --repo or explicit --main/--manifest")
-
-    manifest = args.manifest or (
-        os.path.join(os.path.expanduser(args.repo), "manifest.json")
-        if args.repo
-        else None
-    )
-    if not manifest:
-        raise SystemExit("deploy needs --manifest (or --repo)")
-
-    files = {"main.js": main, "manifest.json": manifest}
-    styles = args.styles or (
-        os.path.join(os.path.expanduser(args.repo), "styles.css") if args.repo else None
-    )
-    if styles and os.path.isfile(styles):
-        files["styles.css"] = styles
-    for name, path in files.items():
-        if not os.path.isfile(path):
-            raise SystemExit(f"missing build file for {name}: {path}")
-    return files
-
-
 def collect_local_file_manifest(local_dir: Path) -> dict[str, dict[str, Any]]:
     files: dict[str, dict[str, Any]] = {}
     for path in sorted(local_dir.rglob("*")):
         if path.is_symlink():
-            raise SystemExit(f"Unexpected symlink in backup: {path}")
+            raise OmdError(f"Unexpected symlink in backup: {path}")
         if not path.is_file():
             continue
         data = path.read_bytes()
@@ -140,71 +109,6 @@ def collect_local_file_manifest(local_dir: Path) -> dict[str, dict[str, Any]]:
             "sha256": sha256(data),
         }
     return files
-
-
-# ---------- lazy device connection ----------
-async def _create_lockdown() -> Any:
-    try:
-        from pymobiledevice3.lockdown import create_using_usbmux
-    except ImportError as exc:
-        raise SystemExit(
-            "iOS commands require pymobiledevice3. Run `uv run --locked --extra ios omd ios ...`."
-        ) from exc
-    try:
-        return await create_using_usbmux()
-    except Exception as exc:
-        raise SystemExit(
-            f"Could not connect to an iPhone over usbmux: {exc}\n"
-            "Unlock the phone, trust this Mac, and confirm it is connected over USB."
-        ) from exc
-
-
-def device_id(lockdown: Any) -> str:
-    return str(
-        getattr(lockdown, "udid", None)
-        or getattr(lockdown, "identifier", None)
-        or "usb-device"
-    )
-
-
-@contextlib.asynccontextmanager
-async def inspector_session_unlocked(lockdown: Any, bundle: str):
-    """One inspector session without the cross-process lock.
-
-    Only for callers that already hold the inspector lock themselves (verify
-    holds it once across several sessions; the flock is not reentrant, so
-    nesting the locked variant would contend against its own process).
-    """
-    from pymobiledevice3.services.webinspector import WebinspectorService
-
-    inspector = WebinspectorService(lockdown=lockdown)
-    await inspector.connect()
-    session = None
-    try:
-        async with inspector:
-            target, session = await open_session(inspector, bundle)
-            yield target, session
-    finally:
-        # pymobiledevice3 never cancels the session's busy-polling receive
-        # task; verify opens several sessions per run, so leaked tasks would
-        # spin (sleep(0) loop) for the rest of the process.
-        receive_task = getattr(session, "_receive_task", None)
-        if receive_task is not None:
-            receive_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await receive_task
-        await inspector.close()
-
-
-@contextlib.asynccontextmanager
-async def inspector_session(lockdown: Any, bundle: str):
-    from .lock import inspector_lock
-
-    # Acquired before WebinspectorService.connect(): a second OMD process would
-    # otherwise hang on the shared inspector session until the first exits.
-    with inspector_lock(device_id(lockdown), bundle):
-        async with inspector_session_unlocked(lockdown, bundle) as pair:
-            yield pair
 
 
 def page_matches_bundle(page: Any, bundle: str) -> bool:
@@ -222,11 +126,129 @@ def page_matches_bundle(page: Any, bundle: str) -> bool:
     return "obsidian" in name
 
 
+def plugin_dir_for(vault_path: str, plugin: str) -> str:
+    validate_segment(plugin, "Plugin ID")
+    return f"{vault_path}/.obsidian/plugins/{plugin}"
+
+
+# ---------- bounded usbmux requests ----------
+async def bounded(awaitable: Awaitable[T], what: str) -> T:
+    try:
+        async with asyncio.timeout(TRANSPORT_TIMEOUT):
+            return await awaitable
+    except TimeoutError as exc:
+        raise DeviceError(
+            f"{what} got no reply within {TRANSPORT_TIMEOUT:.0f}s. {DEVICE_HINT}"
+        ) from exc
+
+
+class BoundedAFC:
+    """An AFC client whose every request is bounded by ``TRANSPORT_TIMEOUT``.
+
+    pymobiledevice3 wraps its AFC methods in decorators, so they are told
+    apart by what a call returns: an awaitable, or an async iterator (walk).
+    """
+
+    def __init__(self, afc: Any):
+        self._afc = afc
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._afc, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            result = attr(*args, **kwargs)
+            if inspect.isawaitable(result):
+                return bounded(result, f"AFC {name}")
+            if hasattr(result, "__anext__"):
+                return _bounded_iteration(result, f"AFC {name}")
+            return result
+
+        return call
+
+
+async def _bounded_iteration(items: Any, what: str) -> AsyncIterator[Any]:
+    while True:
+        try:
+            item = await bounded(anext(items), what)
+        except StopAsyncIteration:
+            return
+        yield item
+
+
+# ---------- lazy device connection ----------
+async def open_device(args: argparse.Namespace) -> IOSDevice:
+    """Connect to the one iPhone this command targets (--device / OMD_DEVICE)."""
+    try:
+        from pymobiledevice3.lockdown import create_using_usbmux
+        from pymobiledevice3.usbmux import list_devices
+    except ImportError as exc:
+        raise OmdError(
+            "iOS commands require pymobiledevice3. Run `uv run --locked --extra ios omd ios ...`."
+        ) from exc
+    try:
+        devices = await bounded(list_devices(), "usbmuxd")
+    except OmdError:
+        raise
+    except Exception as exc:
+        raise DeviceError(f"Could not list iPhones over usbmux: {exc}") from exc
+    udid = choose_device(
+        requested_device(args, "OMD_DEVICE"),
+        sorted({device.serial for device in devices}),
+        kind="iPhone",
+        hint=DEVICE_HINT,
+    )
+    try:
+        lockdown = await bounded(create_using_usbmux(serial=udid), "lockdownd")
+    except OmdError:
+        raise
+    except Exception as exc:
+        raise DeviceError(
+            f"Could not connect to iPhone {udid} over usbmux: {exc}\n{DEVICE_HINT}"
+        ) from exc
+    return IOSDevice(lockdown, args.bundle)
+
+
+def device_id(lockdown: Any) -> str:
+    return str(
+        getattr(lockdown, "udid", None)
+        or getattr(lockdown, "identifier", None)
+        or "usb-device"
+    )
+
+
+@contextlib.asynccontextmanager
+async def inspector_session(lockdown: Any, bundle: str):
+    """One inspector session on the bundle's page; the caller holds the inspector lock."""
+    from pymobiledevice3.services.webinspector import WebinspectorService
+
+    inspector = WebinspectorService(lockdown=lockdown)
+    await bounded(inspector.connect(), "Web Inspector")
+    session = None
+    try:
+        async with inspector:
+            target, session = await bounded(
+                open_session(inspector, bundle), "Web Inspector"
+            )
+            yield target, session
+    finally:
+        # pymobiledevice3 never cancels the session's busy-polling receive
+        # task; verify opens several sessions per run, so leaked tasks would
+        # spin (sleep(0) loop) for the rest of the process.
+        receive_task = getattr(session, "_receive_task", None)
+        if receive_task is not None:
+            receive_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await receive_task
+        await inspector.close()
+
+
 async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
     pages = await inspector.get_open_application_pages(timeout=3)
     target = next((page for page in pages if page_matches_bundle(page, bundle)), None)
     if target is None:
-        raise SystemExit(
+        raise DeviceError(
             f"No inspectable page for bundle {bundle!r}. Unlock the phone, open the app, and "
             "enable Settings > Apps > Safari > Advanced > Web Inspector.\n"
             f"Pages seen: {[str(page) for page in pages]}"
@@ -237,7 +259,7 @@ async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
 
 
 # ---------- robust async-aware eval (base64 chunk + stash-and-poll) ----------
-async def ev(session: Any, expr: str, eval_timeout: float = 30.0) -> Any:
+async def ev(session: Any, expr: str, eval_timeout: float = EVAL_TIMEOUT) -> Any:
     """Evaluate JS against the page, awaiting promises and surviving WebKit quirks.
 
     The bundled pymobiledevice3 throws ``KeyError: 'preview'`` on a JS ``null``
@@ -295,90 +317,181 @@ async def _evaluate(session: Any, expr: str) -> Any:
         await asyncio.sleep(0.1)
 
 
-# ---------- runtime state / plugin lifecycle ----------
-async def read_vault_identity(session: Any) -> dict[str, Any]:
-    """Identity of the vault Obsidian has open: display name + backing storage.
+# ---------- console capture ----------
+ERROR_HOOK_JS = """((w) => {
+    if (w.__omdHooked) return "already";
+    w.__omdHooked = true;
+    w.addEventListener("error", (e) => console.error("[onerror]", e.message,
+        (e.filename || "") + ":" + (e.lineno || ""), e.error && e.error.stack || ""));
+    w.addEventListener("unhandledrejection", (e) => console.error("[unhandledrejection]",
+        e.reason && (e.reason.stack || e.reason) || e.reason));
+    return "hooked";
+})(window)"""
 
-    The name alone is ambiguous (two vaults can share it); the recorded
-    localStorage path pins down which storage backs the open vault.
+
+def install_console_capture(session: Any, emit: Any) -> None:
+    """Route Console.messageAdded events to ``emit(message_dict)``.
+
+    Replaces pymobiledevice3's default console handlers on this session: they
+    log only ``message.text`` (the first console argument) and drop the
+    ``parameters`` array holding the rest. Install before ``console_enable()``
+    so the replay of buffered messages already goes through ``emit``. A repeat
+    notification re-emits the previous message with its updated count.
     """
-    from . import provision as prov
+    last_message: dict[str, Any] | None = None
 
-    raw = (
-        await ev(
-            session,
-            f"""(() => ({{
-        name: app.vault?.getName?.() ?? null,
-        path: {prov.CURRENT_SELECTED_VAULT_JS},
-    }}))()""",
+    def on_added(response: dict[str, Any]) -> None:
+        nonlocal last_message
+        last_message = response["params"]["message"]
+        emit(last_message)
+
+    def on_repeat(response: dict[str, Any]) -> None:
+        if last_message is None:
+            return
+        repeated = dict(last_message)
+        count = response.get("params", {}).get("count")
+        if count:
+            repeated["repeatCount"] = count
+        emit(repeated)
+
+    session.response_methods["Console.messageAdded"] = on_added
+    session.response_methods["Console.messageRepeatCountUpdated"] = on_repeat
+
+
+class IOSPage:
+    """An inspector session; with console capture, events accumulate in ``events``."""
+
+    def __init__(self, session: Any, target: Any):
+        self.session = session
+        self.target = target
+        self.events: list[dict[str, Any]] = []
+
+    async def eval(
+        self,
+        expr: str,
+        *,
+        eval_timeout: float = EVAL_TIMEOUT,
+        await_promise: bool = True,
+    ) -> Any:
+        return await ev(self.session, expr, eval_timeout=eval_timeout)
+
+    async def probe(
+        self, expr: str, *, eval_timeout: float, console: list[dict[str, Any]]
+    ) -> Any:
+        first = len(self.events)
+        try:
+            return await self.eval(expr, eval_timeout=eval_timeout)
+        finally:
+            console.extend(self.events[first:])
+
+    async def capture(self, seconds: float) -> list[dict[str, Any]]:
+        first = len(self.events)
+        await asyncio.sleep(seconds)
+        return self.events[first:]
+
+
+# ---------- the device ----------
+class IOSDevice:
+    """An iPhone over usbmux: Web Inspector for the page, AFC for vault files."""
+
+    platform = "ios"
+
+    def __init__(self, lockdown: Any, bundle: str):
+        self.lockdown = lockdown
+        self.bundle = bundle
+        self.id = device_id(lockdown)
+
+    @contextlib.asynccontextmanager
+    async def connect(self):
+        from .lock import inspector_lock
+
+        # Acquired before WebinspectorService.connect(): a second OMD process would
+        # otherwise hang on the shared inspector session until the first exits.
+        with inspector_lock(self.id, self.bundle):
+            yield self.id
+
+    @contextlib.asynccontextmanager
+    async def page(self, *, console: bool = False):
+        from .console_fmt import format_console_event
+
+        async with inspector_session(self.lockdown, self.bundle) as (target, session):
+            page = IOSPage(session, target)
+            if console:
+                install_console_capture(
+                    session,
+                    lambda message: page.events.append(
+                        format_console_event(message, utc_now_iso())
+                    ),
+                )
+                await session.console_enable()
+                await page.eval(ERROR_HOOK_JS)
+            yield page
+
+    @contextlib.asynccontextmanager
+    async def afc(self):
+        """The app's documents container (house_arrest, documents only)."""
+        from pymobiledevice3.services.house_arrest import HouseArrestService
+
+        afc = BoundedAFC(
+            await bounded(
+                HouseArrestService.create(
+                    self.lockdown, self.bundle, documents_only=True
+                ),
+                "house_arrest",
+            )
         )
-        or {}
-    )
-    return prov.vault_identity(raw.get("name"), raw.get("path"))
+        try:
+            yield afc
+        finally:
+            await afc.close()
 
+    def vault_identity(self, name: str | None, path: str | None) -> dict[str, Any]:
+        return prov.vault_identity(name, path)
 
-async def read_runtime_state(session: Any, plugin: str | None) -> dict[str, Any]:
-    plugin_expr = (
-        "null"
-        if not plugin
-        else f"""(() => {{
-        const id = {js(plugin)};
-        const p = app.plugins.plugins[id];
-        return {{
-            id,
-            manifestKnown: app.plugins.manifests?.[id] ?? null,
-            enabled: Array.from(app.plugins.enabledPlugins ?? []).includes(id),
-            instantiated: Boolean(p),
-            loadedVersion: p?.manifest?.version ?? null,
-        }};
-    }})()"""
-    )
-    return await ev(
-        session,
-        f"""(() => ({{
-        vaultName: app.vault?.getName?.() ?? null,
-        configDir: app.vault?.configDir ?? null,
-        platform: app.isMobile ? "mobile" : "desktop",
-        obsidianApiVersion: (typeof apiVersion !== "undefined" ? apiVersion : (window.apiVersion ?? null)),
-        installedPluginCount: Object.keys(app.plugins?.plugins ?? {{}}).length,
-        enabledPluginCount: Array.from(app.plugins?.enabledPlugins ?? []).length,
-        plugin: {plugin_expr},
-    }}))()""",
-    )
+    def vault_dir(self, vault_name: str) -> str:
+        validate_segment(vault_name, "Vault name")
+        return f"{prov.IOS_DOCUMENTS_ROOT}/{vault_name}"
 
+    def open_path(self, identity: dict[str, Any], vault_name: str) -> str:
+        # AFC's /Documents view does not expose the sandbox-absolute path, so
+        # derive it from the vault Obsidian has open.
+        return prov.derive_sibling_vault_path(
+            identity.get("selectedVaultPath"), vault_name
+        )
 
-async def enable_plugin(session: Any, plugin: str) -> dict[str, Any]:
-    # setEnable(true) first (as on Android): Restricted Mode would record the
-    # id but never instantiate the plugin until community plugins are enabled.
-    return await ev(
-        session,
-        f"""(async () => {{
-        const id = {js(plugin)};
-        try {{
-            if (app.plugins.setEnable) await app.plugins.setEnable(true);
-            await app.plugins.loadManifests();
-            if (app.plugins.plugins[id]) await app.plugins.disablePlugin(id);
-            await (app.plugins.enablePluginAndSave
-                ? app.plugins.enablePluginAndSave(id)
-                : app.plugins.enablePlugin(id));
-            return {{
-                ok: true,
-                enabled: Array.from(app.plugins.enabledPlugins ?? []).includes(id),
-                instantiated: Boolean(app.plugins.plugins[id]),
-                version: app.plugins.plugins[id]?.manifest?.version ?? null,
-            }};
-        }} catch (e) {{ return {{ok: false, error: String((e && e.stack) || e)}}; }}
-    }})()""",
-    )
+    def vault_may_be_open(self, identity: dict[str, Any], vault_name: str) -> bool:
+        return prov.ios_vault_may_be_open(identity, vault_name)
+
+    async def grant_vault_access(self) -> dict[str, Any]:
+        # The app container is always readable by the app itself.
+        return {}
+
+    async def provision_vault(
+        self,
+        vault_name: str,
+        plugin: str | None,
+        files: dict[str, str] | None,
+        data_seed: bytes | None,
+    ) -> dict[str, Any]:
+        async with self.afc() as afc:
+            provisioned = await provision_scratch_vault(
+                afc, self.vault_dir(vault_name), plugin, files, data_seed
+            )
+        # AFC house_arrest can only write inside the app's own sandbox, so a
+        # provisioned vault is app-container-backed by construction. A
+        # same-name vault Obsidian may have open could still be iCloud or
+        # external - `diagnose` reports which one is actually selected.
+        return {**provisioned, "storageKind": "app-container"}
+
+    async def remove_vault(self, vault_name: str) -> tuple[bool, list[str]]:
+        vault_path = self.vault_dir(vault_name)
+        async with self.afc() as afc:
+            if not await afc.exists(vault_path):
+                return False, []
+            return True, [str(item) for item in await afc.rm(vault_path, force=True)]
 
 
 # ---------- AFC (house_arrest documents container) ----------
-async def afc_open(lockdown: Any, bundle: str) -> Any:
-    from pymobiledevice3.services.house_arrest import HouseArrestService
-
-    return await HouseArrestService.create(lockdown, bundle, documents_only=True)
-
-
 async def afc_find_vault(afc: Any, prefer: str | None) -> tuple[str, list[str]]:
     candidates: list[str] = []
     for name in await afc.listdir("/Documents"):
@@ -391,22 +504,17 @@ async def afc_find_vault(afc: Any, prefer: str | None) -> tuple[str, list[str]]:
     if prefer and prefer != "auto":
         if prefer in candidates:
             return f"/Documents/{prefer}", candidates
-        raise SystemExit(
+        raise OmdError(
             f"Vault {prefer!r} was not found under /Documents. "
             f"Vaults with .obsidian: {candidates or '(none)'}"
         )
     if len(candidates) == 1:
         return f"/Documents/{candidates[0]}", candidates
     if not candidates:
-        raise SystemExit(
+        raise OmdError(
             "No Obsidian vault (.obsidian) found under the app's Documents container."
         )
-    raise SystemExit(f"Multiple vaults found; pass --vault one of: {candidates}")
-
-
-def plugin_dir_for(vault_path: str, plugin: str) -> str:
-    validate_segment(plugin, "Plugin ID")
-    return f"{vault_path}/.obsidian/plugins/{plugin}"
+    raise OmdError(f"Multiple vaults found; pass --vault one of: {candidates}")
 
 
 async def afc_put_verified(afc: Any, remote_path: str, data: bytes) -> dict[str, Any]:
@@ -453,7 +561,7 @@ async def backup_existing_plugin(
         await afc.pull(remote_plugin_dir, str(target), progress_bar=False)
         local_plugin_dir = target / posixpath.basename(remote_plugin_dir)
         if collect_local_file_manifest(local_plugin_dir) != file_manifest:
-            raise SystemExit(
+            raise OmdError(
                 f"Pre-deploy backup verification failed; refusing to write to the phone. Backup: {target}"
             )
 
@@ -485,292 +593,8 @@ def iter_backups() -> list[Path]:
 def latest_backup() -> Path:
     backups = iter_backups()
     if not backups:
-        raise SystemExit(f"No backups found below {backup_root()}")
+        raise OmdError(f"No backups found below {backup_root()}")
     return backups[-1]
-
-
-# ---------- commands ----------
-async def cmd_pages(lockdown: Any, args: argparse.Namespace) -> int:
-    from pymobiledevice3.services.webinspector import WebinspectorService
-
-    from .lock import inspector_lock
-
-    with inspector_lock(device_id(lockdown), args.bundle):
-        inspector = WebinspectorService(lockdown=lockdown)
-        await inspector.connect()
-        try:
-            async with inspector:
-                pages = await inspector.get_open_application_pages(timeout=3)
-                if args.json:
-                    print(
-                        json.dumps(
-                            [str(page) for page in pages], indent=2, ensure_ascii=False
-                        )
-                    )
-                else:
-                    for page in pages:
-                        print(page)
-        finally:
-            await inspector.close()
-    return 0
-
-
-async def cmd_eval(lockdown: Any, args: argparse.Namespace) -> int:
-    from .probes import load_probe
-
-    expr = load_probe(args.probe) if args.probe else args.expr
-    if expr is None:
-        if not sys.stdin.isatty():
-            expr = sys.stdin.read()
-        else:
-            raise SystemExit(
-                "Provide a JS expression, --probe <file|name>, or JavaScript on stdin."
-            )
-
-    async with inspector_session(lockdown, args.bundle) as (_target, session):
-        result = await ev(session, expr, eval_timeout=args.timeout)
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    if isinstance(result, dict) and result.get("ok") is False:
-        return 2
-    return 0
-
-
-async def cmd_command(lockdown: Any, args: argparse.Namespace) -> int:
-    async with inspector_session(lockdown, args.bundle) as (_target, session):
-        result = await ev(
-            session,
-            f"(() => ({{executed: app.commands.executeCommandById({js(args.command_id)})}}))()",
-        )
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 0
-
-
-async def cmd_diagnose(lockdown: Any, args: argparse.Namespace) -> int:
-    from . import provision as prov
-
-    report: dict[str, Any] = {}
-    async with inspector_session(lockdown, args.bundle) as (target, session):
-        report["inspectorTarget"] = str(target)
-        report["vaultIdentity"] = await read_vault_identity(session)
-        report["runtime"] = await read_runtime_state(session, args.plugin)
-
-    if args.plugin:
-        afc = await afc_open(lockdown, args.bundle)
-        try:
-            vault_path, vaults = await afc_find_vault(afc, args.vault)
-            pdir = plugin_dir_for(vault_path, args.plugin)
-            report["afc"] = {
-                "vaultPath": vault_path,
-                "vaults": vaults,
-                # Whether this AFC candidate is the vault Obsidian actually has
-                # open: same-name vaults on different storage make the name
-                # alone misleading.
-                "correspondsToRuntimeVault": prov.afc_vault_corresponds(
-                    report["vaultIdentity"].get("selectedVaultPath"),
-                    vault_path.rsplit("/", 1)[-1],
-                ),
-                "pluginDir": pdir,
-                "pluginDirExists": await afc.exists(pdir),
-                "pluginFiles": await afc.listdir(pdir)
-                if await afc.exists(pdir)
-                else [],
-            }
-        finally:
-            await afc.close()
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    return 0
-
-
-async def cmd_reload(lockdown: Any, args: argparse.Namespace) -> int:
-    async with inspector_session(lockdown, args.bundle) as (_target, session):
-        identity = await read_vault_identity(session)
-        guard_real_vault(identity.get("vaultName") or "", args, "reload", identity)
-        result = await enable_plugin(session, args.plugin)
-    result["vaultIdentity"] = identity
-    print(json.dumps(result, indent=2, ensure_ascii=False))
-    return 2 if result.get("ok") is False else 0
-
-
-async def cmd_deploy(lockdown: Any, args: argparse.Namespace) -> int:
-    from . import provision as prov
-
-    files = resolve_plugin_files(args)
-
-    async with inspector_session(lockdown, args.bundle) as (_target, session):
-        identity = await read_vault_identity(session)
-        state_before = await read_runtime_state(session, args.plugin)
-
-        afc = await afc_open(lockdown, args.bundle)
-        try:
-            vault_path, _vaults = await afc_find_vault(afc, args.vault)
-            vault_name = vault_path.rsplit("/", 1)[-1]
-            guard_real_vault(vault_name, args, "deploy", identity)
-
-            # Name equality alone is not identity: a same-name iCloud/external
-            # vault would pass it while AFC writes to the app-container twin
-            # Obsidian is not running. Require the open vault to be the
-            # app-container vault this AFC path actually backs.
-            if not prov.afc_vault_corresponds(
-                identity.get("selectedVaultPath"), vault_name
-            ):
-                raise SystemExit(
-                    "Refusing to deploy: the AFC target vault is not the vault open in Obsidian.\n"
-                    f"AFC target vault: {vault_name!r} (app-container, {vault_path})\n"
-                    f"Open Obsidian vault: {prov.describe_vault_identity(identity)}\n"
-                    "Open the app-container target vault on the phone, then rerun deploy."
-                )
-
-            pdir = plugin_dir_for(vault_path, args.plugin)
-            dev_id = device_id(lockdown)
-            report: dict[str, Any] = {"deployTarget": pdir, "vaultIdentity": identity}
-
-            if not args.no_backup:
-                report["backup"] = str(
-                    await backup_existing_plugin(
-                        afc, pdir, dev_id, vault_name, args.plugin, state_before
-                    )
-                )
-
-            with contextlib.suppress(Exception):
-                await afc.makedirs(pdir)
-
-            pushed: dict[str, Any] = {}
-            for name, path in files.items():
-                pushed[name] = await afc_put_verified(
-                    afc,
-                    f"{pdir}/{name}",
-                    await asyncio.to_thread(Path(path).read_bytes),
-                )
-            pushed[".hotreload"] = await afc_put_verified(
-                afc, f"{pdir}/.hotreload", b""
-            )
-            report["pushed"] = pushed
-            if not all(entry.get("ok") for entry in pushed.values()):
-                print(json.dumps(report, indent=2, ensure_ascii=False))
-                raise SystemExit("At least one pushed file failed byte verification.")
-        finally:
-            await afc.close()
-
-        report["enable"] = await enable_plugin(session, args.plugin)
-        report["runtimeAfter"] = await read_runtime_state(session, args.plugin)
-
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    instantiated = (report.get("runtimeAfter", {}).get("plugin") or {}).get(
-        "instantiated"
-    )
-    return 0 if instantiated else 2
-
-
-async def _stage_and_swap(
-    afc: Any, local: Path, remote: str, expected: dict[str, Any]
-) -> None:
-    """Verify on the same filesystem before moving the live plugin aside."""
-    stage = f"{posixpath.dirname(remote)}/.omd-restore-{uuid4().hex}"
-    staged = f"{stage}/{local.name}"
-    # Keep the rollback copy outside the staging dir even if rollback fails.
-    previous = f"{stage}-previous"
-    await afc.makedirs(stage)
-    try:
-        await afc.push(str(local), stage, progress_bar=False)
-        if await collect_remote_file_manifest(afc, staged) != expected:
-            raise SystemExit(
-                "Restore verification failed: staged files differ from the backup manifest."
-            )
-        replacing = await afc.exists(remote)
-        if replacing:
-            await afc.rename(remote, previous)
-        try:
-            await afc.rename(staged, remote)
-        except BaseException:
-            if replacing:
-                await afc.rename(previous, remote)
-            raise
-        if replacing:
-            await afc.rm(previous)
-    finally:
-        await afc.rm(stage)
-
-
-def _load_backup(backup: str | None) -> tuple[Path, dict[str, Any]]:
-    source = Path(backup).expanduser() if backup else latest_backup()
-    manifest_path = source / "backup-manifest.json"
-    if not manifest_path.is_file():
-        raise SystemExit(f"Backup manifest not found: {manifest_path}")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-
-    plugin = manifest["pluginId"]
-    vault_name = manifest.get("vaultName")
-    validate_segment(plugin, "Plugin ID")
-    validate_segment(vault_name, "Vault name")
-    local_plugin_dir = source / plugin
-    existed = manifest.get("remotePluginDirExisted")
-    expected = manifest.get("fileManifest")
-    if not isinstance(existed, bool) or not isinstance(expected, dict):
-        raise SystemExit(
-            "Invalid backup manifest: expected remotePluginDirExisted and fileManifest."
-        )
-    if existed:
-        if not local_plugin_dir.is_dir() or local_plugin_dir.is_symlink():
-            raise SystemExit(
-                f"Backup plugin folder not found or unsafe: {local_plugin_dir}"
-            )
-        if collect_local_file_manifest(local_plugin_dir) != expected:
-            raise SystemExit("Backup files do not match the recorded file manifest.")
-    elif expected or local_plugin_dir.exists():
-        raise SystemExit(
-            "Backup contains plugin files but records no original plugin directory."
-        )
-
-    return local_plugin_dir, manifest
-
-
-async def cmd_restore(lockdown: Any, args: argparse.Namespace) -> int:
-    local_plugin_dir, manifest = await asyncio.to_thread(_load_backup, args.backup)
-    plugin = manifest["pluginId"]
-    vault_name = manifest["vaultName"]
-    remote_plugin_dir = manifest["remotePluginDir"]
-    expected_device = manifest.get("deviceId")
-    current_device = device_id(lockdown)
-    if expected_device and expected_device != current_device and not args.force:
-        raise SystemExit(
-            "Refusing to restore a backup from a different device without --force.\n"
-            f"Backup device: {expected_device}\nConnected device: {current_device}"
-        )
-
-    afc = await afc_open(lockdown, args.bundle)
-    try:
-        vault_path, _vaults = await afc_find_vault(afc, vault_name)
-        expected_dir = plugin_dir_for(vault_path, plugin)
-        if remote_plugin_dir != expected_dir:
-            raise SystemExit(
-                "Backup plugin path does not match the connected device's current vault path.\n"
-                f"backup={remote_plugin_dir} current={expected_dir}"
-            )
-        if manifest["remotePluginDirExisted"]:
-            await _stage_and_swap(
-                afc, local_plugin_dir, remote_plugin_dir, manifest["fileManifest"]
-            )
-            print(f"Restored {local_plugin_dir} -> {remote_plugin_dir}")
-        else:
-            if await afc.exists(remote_plugin_dir):
-                undeleted = await afc.rm(remote_plugin_dir, force=True)
-                if undeleted:
-                    raise SystemExit(
-                        f"Could not remove current remote plugin dir: {undeleted}"
-                    )
-            print(
-                f"Removed {remote_plugin_dir}; backup recorded no plugin dir existed before deploy."
-            )
-            return 0
-    finally:
-        await afc.close()
-
-    if args.no_reload:
-        return 0
-    async with inspector_session(lockdown, args.bundle) as (_target, session):
-        result = await enable_plugin(session, plugin)
-    print(json.dumps({"reload": result}, indent=2, ensure_ascii=False))
-    return 2 if result.get("ok") is False else 0
 
 
 async def existing_vault_files_afc(afc: Any, vault_path: str) -> set[str]:
@@ -783,19 +607,16 @@ async def existing_vault_files_afc(afc: Any, vault_path: str) -> set[str]:
 
 async def provision_scratch_vault(
     afc: Any,
-    vault_name: str,
+    vault_path: str,
     plugin: str | None,
     files: dict[str, str] | None,
     data_seed: bytes | None,
 ) -> dict[str, Any]:
     """Write the vault skeleton (and plugin artifacts, hash-verified) over AFC.
 
-    Shared by `provision` and `verify`. Idempotency lives in
-    ``prov.plan_writes``; every plugin file push is byte/hash verified.
+    Idempotency lives in ``prov.plan_writes``; every plugin file push is
+    byte/hash verified.
     """
-    from . import provision as prov
-
-    vault_path = f"{prov.IOS_DOCUMENTS_ROOT}/{vault_name}"
     skeleton = prov.vault_skeleton(plugin, data_seed)
     existing = await existing_vault_files_afc(afc, vault_path)
     to_write = prov.plan_writes(skeleton, existing)
@@ -824,142 +645,245 @@ async def provision_scratch_vault(
     }
 
 
-async def cmd_provision(lockdown: Any, args: argparse.Namespace) -> int:
-    from . import provision as prov
+# ---------- commands ----------
+async def cmd_pages(device: IOSDevice, args: argparse.Namespace) -> int:
+    from pymobiledevice3.services.webinspector import WebinspectorService
 
-    vault_name, vault_name_source = prov.resolve_vault_name(
-        args.vault, getattr(args, "plugin", None)
-    )
-    vault_path = f"{prov.IOS_DOCUMENTS_ROOT}/{vault_name}"
-
-    if args.remove:
-        prov.guard_remove_vault(vault_name)
-        async with inspector_session(lockdown, args.bundle) as (_target, session):
-            identity = await read_vault_identity(session)
-        if prov.ios_vault_may_be_open(identity, vault_name):
-            prov.refuse_remove_open_vault(vault_name, identity.get("selectedVaultPath"))
-
-    afc = await afc_open(lockdown, args.bundle)
-    try:
-        if args.remove:
-            existed = await afc.exists(vault_path)
-            if existed:
-                undeleted = await afc.rm(vault_path, force=True)
-                if undeleted:
-                    raise SystemExit(
-                        f"Could not fully remove {vault_path}: {undeleted}"
-                    )
-            print(
-                json.dumps(
-                    {
-                        "action": "remove",
-                        "vaultPath": vault_path,
-                        "vaultName": vault_name,
-                        "vaultNameSource": vault_name_source,
-                        "removed": existed,
-                    },
-                    indent=2,
-                )
-            )
-            return 0
-
-        prov.guard_provision_vault(
-            vault_name, confirm_real=args.confirm_real_vault, test_vault=args.test_vault
-        )
-        files = resolve_plugin_files(args) if args.plugin else None
-        data_seed = await prov.read_data_seed(args.data)
-        provisioned = await provision_scratch_vault(
-            afc, vault_name, args.plugin, files, data_seed
-        )
-        plugin_report = provisioned["plugin"]
-    finally:
-        await afc.close()
-
-    opened: dict[str, Any] | None = None
-    if args.open:
-        # Derive the sandbox-absolute vault path from the currently-open vault
-        # (AFC's /Documents view does not expose it), then register + select +
-        # reload via the same localStorage mechanism as Android.
-        async with inspector_session(lockdown, args.bundle) as (_target, session):
-            current = await ev(session, prov.CURRENT_SELECTED_VAULT_JS)
-            open_path = prov.derive_sibling_vault_path(current, vault_name)
-            opened = await ev(
-                session, prov.open_vault_js(open_path, trust_plugins=bool(args.plugin))
-            )
-
-    report = {
-        "action": "provision",
-        "vaultPath": vault_path,
-        "vaultName": vault_name,
-        "vaultNameSource": vault_name_source,
-        # AFC house_arrest can only write inside the app's own sandbox, so a
-        # provisioned vault is app-container-backed by construction. A
-        # same-name vault Obsidian may have open could still be iCloud or
-        # external - `diagnose` reports which one is actually selected.
-        "storageKind": "app-container",
-        "wrote": provisioned["wrote"],
-        "skipped": provisioned["skipped"],
-        "plugin": plugin_report,
-        "opened": opened,
-        "openVaultHint": prov.open_hint(args.open, args.plugin, "ios"),
-    }
-    print(json.dumps(report, indent=2, ensure_ascii=False))
-    if plugin_report and not all(
-        entry.get("ok") for entry in plugin_report["pushed"].values()
-    ):
-        raise SystemExit("At least one pushed plugin file failed byte verification.")
+    async with device.connect():
+        inspector = WebinspectorService(lockdown=device.lockdown)
+        await bounded(inspector.connect(), "Web Inspector")
+        try:
+            async with inspector:
+                pages = await inspector.get_open_application_pages(timeout=3)
+        finally:
+            await inspector.close()
+    if args.json:
+        print_json([str(page) for page in pages])
+    else:
+        for page in pages:
+            print(page)
     return 0
 
 
-ERROR_HOOK_JS = """((w) => {
-    if (w.__omdHooked) return "already";
-    w.__omdHooked = true;
-    w.addEventListener("error", (e) => console.error("[onerror]", e.message,
-        (e.filename || "") + ":" + (e.lineno || ""), e.error && e.error.stack || ""));
-    w.addEventListener("unhandledrejection", (e) => console.error("[unhandledrejection]",
-        e.reason && (e.reason.stack || e.reason) || e.reason));
-    return "hooked";
-})(window)"""
+async def cmd_command(device: IOSDevice, args: argparse.Namespace) -> int:
+    async with device.connect(), device.page() as page:
+        result = await page.eval(
+            f"(() => ({{executed: app.commands.executeCommandById({js(args.command_id)})}}))()"
+        )
+    print_json(result)
+    return 0
 
 
-def utc_now_iso() -> str:
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
+async def cmd_diagnose(device: IOSDevice, args: argparse.Namespace) -> int:
+    async def diagnose(page: Any, identity: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "inspectorTarget": str(page.target),
+            "vaultIdentity": identity,
+            "runtime": await read_runtime_state(page, args.plugin),
+        }
+
+    async with device.connect():
+        report = await in_vault(device, diagnose)
+
+    if args.plugin:
+        async with device.afc() as afc:
+            vault_path, vaults = await afc_find_vault(afc, args.vault)
+            pdir = plugin_dir_for(vault_path, args.plugin)
+            exists = await afc.exists(pdir)
+            report["afc"] = {
+                "vaultPath": vault_path,
+                "vaults": vaults,
+                # Whether this AFC candidate is the vault Obsidian actually has
+                # open: same-name vaults on different storage make the name
+                # alone misleading.
+                "correspondsToRuntimeVault": prov.afc_vault_corresponds(
+                    report["vaultIdentity"].get("selectedVaultPath"),
+                    vault_path.rsplit("/", 1)[-1],
+                ),
+                "pluginDir": pdir,
+                "pluginDirExists": exists,
+                "pluginFiles": await afc.listdir(pdir) if exists else [],
+            }
+    print_json(report)
+    return 0
 
 
-def install_console_capture(session: Any, emit: Any) -> None:
-    """Route Console.messageAdded events to ``emit(message_dict)``.
+async def cmd_deploy(device: IOSDevice, args: argparse.Namespace) -> int:
+    files = resolve_plugin_files(args)
 
-    Replaces pymobiledevice3's default console handlers on this session: they
-    log only ``message.text`` (the first console argument) and drop the
-    ``parameters`` array holding the rest. Install before ``console_enable()``
-    so the replay of buffered messages already goes through ``emit``. A repeat
-    notification re-emits the previous message with its updated count.
-    """
-    last_message: dict[str, Any] | None = None
+    async def deploy(page: Any, identity: dict[str, Any]) -> dict[str, Any]:
+        state_before = await read_runtime_state(page, args.plugin)
+        async with device.afc() as afc:
+            vault_path, _vaults = await afc_find_vault(afc, args.vault)
+            vault_name = vault_path.rsplit("/", 1)[-1]
+            guard_real_vault(vault_name, args, "deploy", identity)
 
-    def on_added(response: dict[str, Any]) -> None:
-        nonlocal last_message
-        last_message = response["params"]["message"]
-        emit(last_message)
+            # Name equality alone is not identity: a same-name iCloud/external
+            # vault would pass it while AFC writes to the app-container twin
+            # Obsidian is not running. Require the open vault to be the
+            # app-container vault this AFC path actually backs.
+            if not prov.afc_vault_corresponds(
+                identity.get("selectedVaultPath"), vault_name
+            ):
+                raise OmdError(
+                    "Refusing to deploy: the AFC target vault is not the vault open in Obsidian.\n"
+                    f"AFC target vault: {vault_name!r} (app-container, {vault_path})\n"
+                    f"Open Obsidian vault: {prov.describe_vault_identity(identity)}\n"
+                    "Open the app-container target vault on the phone, then rerun deploy."
+                )
 
-    def on_repeat(response: dict[str, Any]) -> None:
-        if last_message is None:
-            return
-        repeated = dict(last_message)
-        count = response.get("params", {}).get("count")
-        if count:
-            repeated["repeatCount"] = count
-        emit(repeated)
+            pdir = plugin_dir_for(vault_path, args.plugin)
+            report: dict[str, Any] = {"deployTarget": pdir, "vaultIdentity": identity}
 
-    session.response_methods["Console.messageAdded"] = on_added
-    session.response_methods["Console.messageRepeatCountUpdated"] = on_repeat
+            if not args.no_backup:
+                report["backup"] = str(
+                    await backup_existing_plugin(
+                        afc, pdir, device.id, vault_name, args.plugin, state_before
+                    )
+                )
+
+            with contextlib.suppress(Exception):
+                await afc.makedirs(pdir)
+
+            pushed: dict[str, Any] = {}
+            for name, path in files.items():
+                pushed[name] = await afc_put_verified(
+                    afc,
+                    f"{pdir}/{name}",
+                    await asyncio.to_thread(Path(path).read_bytes),
+                )
+            pushed[".hotreload"] = await afc_put_verified(
+                afc, f"{pdir}/.hotreload", b""
+            )
+            report["pushed"] = pushed
+            if not all(entry.get("ok") for entry in pushed.values()):
+                print_json(report)
+                raise OmdError("At least one pushed file failed byte verification.")
+
+        report["enable"] = await reload_plugin(page, args.plugin)
+        report["runtimeAfter"] = await read_runtime_state(page, args.plugin)
+        return report
+
+    async with device.connect():
+        report = await in_vault(device, deploy)
+    print_json(report)
+    instantiated = (report["runtimeAfter"].get("plugin") or {}).get("instantiated")
+    return 0 if instantiated else 2
 
 
-async def cmd_logs(lockdown: Any, args: argparse.Namespace) -> int:
+async def _stage_and_swap(
+    afc: Any, local: Path, remote: str, expected: dict[str, Any]
+) -> None:
+    """Verify on the same filesystem before moving the live plugin aside."""
+    stage = f"{posixpath.dirname(remote)}/.omd-restore-{uuid4().hex}"
+    staged = f"{stage}/{local.name}"
+    # Keep the rollback copy outside the staging dir even if rollback fails.
+    previous = f"{stage}-previous"
+    await afc.makedirs(stage)
+    try:
+        await afc.push(str(local), stage, progress_bar=False)
+        if await collect_remote_file_manifest(afc, staged) != expected:
+            raise OmdError(
+                "Restore verification failed: staged files differ from the backup manifest."
+            )
+        replacing = await afc.exists(remote)
+        if replacing:
+            await afc.rename(remote, previous)
+        try:
+            await afc.rename(staged, remote)
+        except BaseException:
+            if replacing:
+                await afc.rename(previous, remote)
+            raise
+        if replacing:
+            await afc.rm(previous)
+    finally:
+        await afc.rm(stage)
+
+
+def _load_backup(backup: str | None) -> tuple[Path, dict[str, Any]]:
+    source = Path(backup).expanduser() if backup else latest_backup()
+    manifest_path = source / "backup-manifest.json"
+    if not manifest_path.is_file():
+        raise OmdError(f"Backup manifest not found: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    plugin = manifest["pluginId"]
+    vault_name = manifest.get("vaultName")
+    validate_segment(plugin, "Plugin ID")
+    validate_segment(vault_name, "Vault name")
+    local_plugin_dir = source / plugin
+    existed = manifest.get("remotePluginDirExisted")
+    expected = manifest.get("fileManifest")
+    if not isinstance(existed, bool) or not isinstance(expected, dict):
+        raise OmdError(
+            "Invalid backup manifest: expected remotePluginDirExisted and fileManifest."
+        )
+    if existed:
+        if not local_plugin_dir.is_dir() or local_plugin_dir.is_symlink():
+            raise OmdError(
+                f"Backup plugin folder not found or unsafe: {local_plugin_dir}"
+            )
+        if collect_local_file_manifest(local_plugin_dir) != expected:
+            raise OmdError("Backup files do not match the recorded file manifest.")
+    elif expected or local_plugin_dir.exists():
+        raise OmdError(
+            "Backup contains plugin files but records no original plugin directory."
+        )
+
+    return local_plugin_dir, manifest
+
+
+async def cmd_restore(device: IOSDevice, args: argparse.Namespace) -> int:
+    local_plugin_dir, manifest = await asyncio.to_thread(_load_backup, args.backup)
+    plugin = manifest["pluginId"]
+    vault_name = manifest["vaultName"]
+    remote_plugin_dir = manifest["remotePluginDir"]
+    expected_device = manifest.get("deviceId")
+    if expected_device and expected_device != device.id and not args.force:
+        raise OmdError(
+            "Refusing to restore a backup from a different device without --force.\n"
+            f"Backup device: {expected_device}\nConnected device: {device.id}"
+        )
+
+    async with device.afc() as afc:
+        vault_path, _vaults = await afc_find_vault(afc, vault_name)
+        expected_dir = plugin_dir_for(vault_path, plugin)
+        if remote_plugin_dir != expected_dir:
+            raise OmdError(
+                "Backup plugin path does not match the connected device's current vault path.\n"
+                f"backup={remote_plugin_dir} current={expected_dir}"
+            )
+        if manifest["remotePluginDirExisted"]:
+            await _stage_and_swap(
+                afc, local_plugin_dir, remote_plugin_dir, manifest["fileManifest"]
+            )
+            print(f"Restored {local_plugin_dir} -> {remote_plugin_dir}")
+        else:
+            if await afc.exists(remote_plugin_dir):
+                undeleted = await afc.rm(remote_plugin_dir, force=True)
+                if undeleted:
+                    raise OmdError(
+                        f"Could not remove current remote plugin dir: {undeleted}"
+                    )
+            print(
+                f"Removed {remote_plugin_dir}; backup recorded no plugin dir existed before deploy."
+            )
+            return 0
+
+    if args.no_reload:
+        return 0
+    async with device.connect(), device.page() as page:
+        result = await reload_plugin(page, plugin)
+    print_json({"reload": result})
+    return 0 if result["ok"] else 2
+
+
+async def cmd_logs(device: IOSDevice, args: argparse.Namespace) -> int:
     from .console_fmt import format_console_event, format_console_line
 
-    async with inspector_session(lockdown, args.bundle) as (_target, session):
-        await ev(session, ERROR_HOOK_JS)
+    async with device.connect(), device.page() as page:
+        await page.eval(ERROR_HOOK_JS)
 
         def emit(message: dict[str, Any]) -> None:
             event = format_console_event(message, utc_now_iso())
@@ -970,10 +894,10 @@ async def cmd_logs(lockdown: Any, args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-        install_console_capture(session, emit)
+        install_console_capture(page.session, emit)
         if not args.json:
             print(f"-- streaming console + uncaught errors for {args.seconds}s --")
-        await session.console_enable()
+        await page.session.console_enable()
         await asyncio.sleep(args.seconds)
     return 0
 
@@ -992,22 +916,18 @@ def cmd_backups(args: argparse.Namespace) -> int:
                 "remotePluginDirExisted": data.get("remotePluginDirExisted"),
             }
         )
-    print(
-        json.dumps(
-            {"backupRoot": str(root), "backups": entries}, indent=2, ensure_ascii=False
-        )
-    )
+    print_json({"backupRoot": str(root), "backups": entries})
     return 0
 
 
-async def cmd_verify(lockdown: Any, args: argparse.Namespace) -> int:
-    from .verify import cmd_verify_ios
+async def cmd_verify(device: IOSDevice, args: argparse.Namespace) -> int:
+    from .verify import run_verify
 
-    return await cmd_verify_ios(lockdown, args)
+    return await run_verify(device, args)
 
 
 # ---------- dispatch ----------
-_ASYNC_COMMANDS = {
+_COMMANDS = {
     "pages": cmd_pages,
     "eval": cmd_eval,
     "command": cmd_command,
@@ -1028,8 +948,7 @@ def dispatch(args: argparse.Namespace) -> int:
     if args.cmd == "backups":
         return cmd_backups(args)
 
-    async def _run() -> int:
-        lockdown = await _create_lockdown()
-        return await _ASYNC_COMMANDS[args.cmd](lockdown, args)
+    async def run() -> int:
+        return await _COMMANDS[args.cmd](await open_device(args), args)
 
-    return asyncio.run(_run())
+    return asyncio.run(run())

@@ -1,5 +1,6 @@
 """Run the restore command against a local directory standing in for AFC."""
 
+import contextlib
 import json
 import os
 import shutil
@@ -10,6 +11,7 @@ from fake_phone import outcome
 
 from obsidian_mobile_debug import ios
 from obsidian_mobile_debug.cli import build_parser
+from obsidian_mobile_debug.errors import OmdError
 
 REMOTE = "/Documents/Notes/.obsidian/plugins/demo"
 
@@ -67,14 +69,19 @@ class LocalAFC:
         pass
 
 
+class LocalDevice(ios.IOSDevice):
+    def __init__(self, afc):
+        super().__init__(lockdown=None, bundle="md.obsidian")
+        self.local_afc = afc
+
+    @contextlib.asynccontextmanager
+    async def afc(self):
+        yield self.local_afc
+
+
 @pytest.fixture
-def restore(monkeypatch, tmp_path):
+def restore(tmp_path):
     afc = LocalAFC(tmp_path / "device")
-
-    async def connect(*_args):
-        return afc
-
-    monkeypatch.setattr(ios, "afc_open", connect)
     local = tmp_path / "demo"
     local.mkdir()
     (local / "main.js").write_bytes(b"backup")
@@ -91,7 +98,7 @@ def restore(monkeypatch, tmp_path):
 
     def run():
         (tmp_path / "backup-manifest.json").write_text(json.dumps(manifest))
-        return outcome(ios.cmd_restore(object(), args))
+        return outcome(ios.cmd_restore(LocalDevice(afc), args))
 
     return afc, local, manifest, run
 
@@ -117,7 +124,7 @@ def test_bad_backup_never_mutates_device(restore, damage):
         local.symlink_to(external, target_is_directory=True)
     result = run()
     assert afc.mutations == [], "invalid backup changed device files"
-    assert isinstance(result, SystemExit)
+    assert isinstance(result, OmdError)
 
 
 @pytest.mark.parametrize("fault", ["transfer", "changed", "rename"])
@@ -130,7 +137,7 @@ def test_failed_restore_preserves_live_files(restore, fault):
         result = exc
     assert (afc.live / "data.json").exists(), "failed restore lost live plugin data"
     assert (afc.live / "data.json").read_bytes() == b"live"
-    assert isinstance(result, (OSError, SystemExit))
+    assert isinstance(result, (OSError, OmdError))
     assert list(afc.live.parent.iterdir()) == [afc.live]
 
 
@@ -162,4 +169,4 @@ def test_manifest_cannot_target_parent_folder(restore):
     )
     result = run()
     assert afc.mutations == [], "parent segment in plugin ID authorized a delete"
-    assert isinstance(result, SystemExit)
+    assert isinstance(result, OmdError)
