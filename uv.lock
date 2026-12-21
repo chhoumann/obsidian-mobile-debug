@@ -853,20 +853,21 @@ wheels = [
 
 [[package]]
 name = "ipsw-parser"
-version = "1.10.0"
+version = "1.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ansilogs" },
     { name = "bytestruct" },
+    { name = "pycryptodome" },
     { name = "pyimg4" },
     { name = "remotezip2" },
     { name = "requests" },
     { name = "rich" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/37/57/39fcbceca2abab47ff6f7dfd1e9d51b6568f121ced6d943713838cb89c16/ipsw_parser-1.10.0.tar.gz", hash = "sha256:7b9e3a531f0349f747f2492dea506452c074aa39c44a80ac5104d6878d72a100", size = 65313, upload-time = "2026-12-01T12:06:53.221Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/22/66/4b6b01933e199306b2daf42487a6ff93889e9a6c3f709e80b7c25ba5ec14/ipsw_parser-1.14.0.tar.gz", hash = "sha256:821a789a4fb6f70c4e826c0978269f1f265e11b181eb08306e9630c245308c07", size = 480509, upload-time = "2026-12-11T16:39:32.264Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/32/67/ecd6545a79358881481876a8e99d5efd3570ab03120c4af19cece4159dbd/ipsw_parser-1.10.0-py3-none-any.whl", hash = "sha256:caea7627ffa1376dee341f0fd6b653ffb277291010902ab755a6eecbba0057cc", size = 44437, upload-time = "2026-12-01T12:06:52.083Z" },
+    { url = "https://files.pythonhosted.org/packages/10/ee/f78be4a30f32c1fb4b79924da2d45aa967a720ead0a26a0ddf5dd2e5e87d/ipsw_parser-1.14.0-py3-none-any.whl", hash = "sha256:a57ad652d65692927c41f5f890b984b4ac81e119b9969e1aeafd777f96bc4a64", size = 218216, upload-time = "2026-12-11T16:39:31.097Z" },
 ]
 
 [[package]]
@@ -1576,16 +1577,16 @@ wheels = [
 
 [[package]]
 name = "pykdebugparser"
-version = "1.10.0"
+version = "1.10.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bytestruct" },
     { name = "click" },
     { name = "termcolor" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/13/77/fc89236fb1d87cafe5d822f55b4d12bdbf291743b496041f37923ffc8aeb/pykdebugparser-1.10.0.tar.gz", hash = "sha256:d21c95d25e36e53b0a0542233bedfec68adf9e8f170bdf3da992e3837664263e", size = 5190162, upload-time = "2026-10-20T21:20:50.836Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d9/ac/c74da82cc60a5d72eccd1479c09fe766172737d6bedcc52f591d8b87369c/pykdebugparser-1.10.1.tar.gz", hash = "sha256:cf526bb54b0e3d3b9afd1a9bec6e3892a1555c23b5b854048be54075ab524e08", size = 5192048, upload-time = "2026-12-13T06:41:58.485Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f7/65/67cde149bdae803fd79eb4e21e5bddc52d397573babc5019d10d3ecc362a/pykdebugparser-1.10.0-py2.py3-none-any.whl", hash = "sha256:2b852c12103b56c851d6a71e96c22dbd3d811a381f0c551a3fa16bede3c697bb", size = 5154029, upload-time = "2026-10-20T21:20:48.42Z" },
+    { url = "https://files.pythonhosted.org/packages/66/0d/5124439d35d0b10c36ec0f8d7621c2b8fa398618901772b3cfe9fcb84e7e/pykdebugparser-1.10.1-py2.py3-none-any.whl", hash = "sha256:863d87160af2e8de087987e15ee9f638eaa391da9afe3c06ef08d8afbad500f4", size = 5154022, upload-time = "2026-12-13T06:41:56.832Z" },
 ]
 
 [[package]]
@@ -1668,7 +1669,7 @@ wheels = [
 
 [[package]]
 name = "pymobiledevice3"
-version = "11.72.1"
+version = "11.76.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ansilogs" },
@@ -1717,9 +1718,9 @@ dependencies = [
     { name = "uvicorn" },
     { name = "wsproto" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c3/5f/d0e9a281302d5a4a98bdc490e71c80800aec3ed11d95b26282c97a35e7e8/pymobiledevice3-11.72.1.tar.gz", hash = "sha256:7aff89cfc819d7345840da985d089063e6c4527e64ffb69adb60b54632dfb43f", size = 1965261, upload-time = "2026-12-08T16:21:47.666Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/83/8d/7d8d619b7eb7e097e64207ec712f1e352773c6a8472262b19576dc1caf82/pymobiledevice3-11.76.0.tar.gz", hash = "sha256:18bff0f0b1d053e06faea8a7b80d7b41083c1bdcade2e9c8736b90fd5d7696a9", size = 1984332, upload-time = "2026-12-13T07:17:20.316Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/3a/a9456acca0792fd38933b0d1497f4251dca6f86ef53201fe47efdcb413b2/pymobiledevice3-11.72.1-py3-none-any.whl", hash = "sha256:a9bec89a61718e62a26caa1a1d491eea1a141587407e78509deea270514c2370", size = 1542069, upload-time = "2026-12-08T16:21:45.158Z" },
+    { url = "https://files.pythonhosted.org/packages/4a/2f/32b410275e3fae92a8ebc7bde4c46efab80fbcaf9a54f05660f220a5da88/pymobiledevice3-11.76.0-py3-none-any.whl", hash = "sha256:57226b18363eef4b4aa2531faf6d841352c4ab9e2255e2487795496da2a629a2", size = 1554068, upload-time = "2026-12-13T07:17:18.164Z" },
 ]
 
 [[package]]
