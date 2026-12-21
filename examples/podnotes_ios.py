@@ -2,7 +2,7 @@
 
 Solves the sync gap: pushes a locally-built Obsidian plugin (main.js /
 manifest.json / styles.css) straight into the phone's vault over USB, then
-enables/reloads it — no App Store, no file sync, no cable copy dance.
+enables/reloads it - no App Store, no file sync, no cable copy dance.
 
 Subcommands:
   diagnose                 Report the plugin's install/enable state on the phone.
@@ -12,7 +12,7 @@ Subcommands:
   logs [--seconds N]       Stream console + uncaught errors from the webview.
 
 Run with:
-  uv run --locked python examples/podnotes_ios.py <cmd>
+  PODNOTES_REPO=/path/to/PodNotes uv run --locked python examples/podnotes_ios.py <cmd>
   # or: ~/.local/share/uv/tools/pymobiledevice3/bin/python podnotes_ios.py <cmd>
 """
 
@@ -30,7 +30,8 @@ from pymobiledevice3.services.webinspector import WebinspectorService
 
 BUNDLE = "md.obsidian"
 PLUGIN_ID = "podnotes"
-REPO = "/Users/christian/Developer/PodNotes"
+# Local plugin checkout to deploy from (default: the current directory).
+REPO = os.environ.get("PODNOTES_REPO", ".")
 # name-on-phone -> local source path. styles.css is added only if it exists.
 LOCAL_FILES = {
     "main.js": f"{REPO}/build/main.js",
@@ -191,7 +192,7 @@ async def cmd_deploy(lockdown):
                 )
             else:
                 print(
-                    "\n⚠️  load reported a problem above — that may BE the crash. Also run `logs`."
+                    "\n⚠️  load reported a problem above - that may BE the crash. Also run `logs`."
                 )
     finally:
         await inspector.close()
@@ -255,7 +256,7 @@ async def cmd_repro(session, max_wait=240, count=1):
         )
     except Exception as e:  # noqa: BLE001
         print(
-            f"  (fire call returned {type(e).__name__} — downloads likely already running)"
+            f"  (fire call returned {type(e).__name__} - downloads likely already running)"
         )
 
     print("Watching app liveness (OOM => becomes unreachable):")
@@ -271,11 +272,11 @@ async def cmd_repro(session, max_wait=240, count=1):
         except Exception as e:  # noqa: BLE001
             print(
                 f"\n💥 Obsidian became UNREACHABLE after ~{elapsed}s ({type(e).__name__}) "
-                f"— killed mid-download. Check crash logs for the JetsamEvent."
+                f"- killed mid-download. Check crash logs for the JetsamEvent."
             )
             return True
     print(
-        f"\nStill alive after {max_wait}s — episode may have fit in memory; try a larger one."
+        f"\nStill alive after {max_wait}s - episode may have fit in memory; try a larger one."
     )
     return False
 
@@ -303,7 +304,7 @@ async def cmd_verify(session, max_wait=360):
             info = await ev(session, probe)
         except Exception as e:  # noqa: BLE001
             print(
-                f"  +{elapsed:>3}s  <app unreachable: {type(e).__name__}> — would mean a crash!"
+                f"  +{elapsed:>3}s  <app unreachable: {type(e).__name__}> - would mean a crash!"
             )
             return False
         size = info.get("size") or 0
