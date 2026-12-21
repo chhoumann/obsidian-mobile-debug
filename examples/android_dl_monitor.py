@@ -78,7 +78,7 @@ async def main():
             info = await asyncio.wait_for(ev(poll), timeout=12)
         except Exception as e:  # noqa: BLE001
             print(
-                f"\n💥 renderer UNREACHABLE at ~{t}s ({type(e).__name__}) — WebView crashed"
+                f"\n💥 renderer UNREACHABLE at ~{t}s ({type(e).__name__}) - WebView crashed"
             )
             return
         print(f"+{t:>3}s {info}")

@@ -3,16 +3,18 @@
 An installable CLI (`omd`) plus hard-won notes for **debugging Obsidian WebViews
 on a physical phone or isolated Android emulator** - driving the page's JS,
 deploying a locally-built plugin, reproducing user-reported bugs, and capturing
-crashes. Both platforms, one command surface:
+crashes. Most commands work the same on both platforms:
 
 - **`omd ios ...`** - iPhone WKWebView via [`pymobiledevice3`](https://github.com/doronz88/pymobiledevice3)
   (WebKit Web Inspector + AFC/house_arrest).
 - **`omd android ...`** - Android Chromium WebView via `adb` + Chrome DevTools
   Protocol.
 
-Built while fixing a real PodNotes bug: downloading a large podcast episode
-OOM-killed Obsidian on mobile. This kit is what made it possible to reproduce it
-on-device, fix it, and verify the fix end-to-end.
+`command`, `restore` and `backups` exist only on iOS, and `setup` only on
+Android.
+
+OMD started as the tooling for a PodNotes bug, where downloading a large podcast
+episode OOM-killed Obsidian on mobile.
 
 ## How it works
 
@@ -100,6 +102,27 @@ omd android setup --acceleration off
 omd android setup --backend container --acknowledge-privileged-container
 export ANDROID_SERIAL=127.0.0.1:5555
 ```
+
+`setup` reads several defaults from the environment, and a flag wins over its
+variable. Names like `API` and `DEVICE` are often set for other reasons, so
+check your shell before running it.
+
+| Variable | Flag | Default |
+|---|---|---|
+| `API` | `--api` | `34` |
+| `ABI` | `--abi` | `auto` (host-native) |
+| `AVD` | `--avd` | `obsidian-debug` |
+| `DEVICE` | `--device` | `pixel_6` |
+| `OMD_ANDROID_STATE_DIR` | `--state-dir` | `${XDG_CACHE_HOME:-~/.cache}/obsidian-mobile-debug` |
+| `ANDROID_SDK_ROOT` | `--sdk-root` | `<state dir>/android-sdk` |
+| `ANDROID_USER_HOME` | `--android-home` | `<state dir>/android-user` |
+| `OBSIDIAN_APK` | `--apk` | latest official GitHub release |
+| `OBSIDIAN_SIGNER_SHA256` | `--signer-sha256` | Obsidian's signer certificate |
+
+With `ANDROID_SDK_ROOT` set, setup installs into that SDK rather than an
+isolated one. Without it, macOS uses Homebrew's `android-commandlinetools` when
+present. `setup --device` is an avdmanager hardware profile, while every other
+Android command's `--device` is an adb serial.
 
 The container backend requires Docker and BinderFS. On Ubuntu, install the
 matching `linux-modules-extra-$(uname -r)` and `docker.io` packages, load
@@ -201,27 +224,27 @@ with `--port`), so concurrent runs never collide.
 | `pages` | List inspectable pages/webviews on the device. |
 | `eval "<js>"` / `eval --probe <file\|name>` | Evaluate an async-aware JS expression (or a probe file) against the page; print JSON. |
 | `command <id>` | Run an Obsidian command by id (`executeCommandById`). |
-| `diagnose [--plugin <id>]` | Report runtime state (vault, platform, plugin counts); with `--plugin`, add that plugin's install/enable state and its AFC files. |
+| `diagnose [--plugin <id>] [--vault <name>]` | Report runtime state (vault, platform, plugin counts); with `--plugin`, add that plugin's install/enable state and its AFC files. `--vault` picks the vault folder when there are several. |
 | `deploy --plugin <id> --repo <path>` | Back up, then AFC-push the build (`main.js` + `manifest.json`, plus `styles.css` if present) into the vault, then reload. |
 | `provision [--plugin <id> --repo <path>] [--open] [--remove]` | Create a scratch vault with an `.obsidian` skeleton (optionally deploy a plugin), open it, or tear it down. See [Provision](#provisioning-a-scratch-vault). |
 | `verify --plugin <id> --repo <path> [--probe <file\|name>]...` | The complete verification loop in one command. See [Verify](#the-verify-loop). |
-| `reload --plugin <id>` | Run `setEnable(true)`, then disable and re-enable the plugin. Exits 2 if the plugin is disabled or has no instance. |
+| `reload --plugin <id>` | Run `setEnable(true)`, then disable and re-enable the plugin. Exits 2 unless the plugin ends up enabled and instantiated. |
 | `logs [--seconds N]` | Stream console + uncaught errors. |
-| `restore [--backup <dir>]` | Restore a pre-deploy backup (newest by default). |
+| `restore [--backup <dir>] [--force] [--no-reload]` | Restore a pre-deploy backup (newest by default). `--force` allows a backup from a different device ID; `--no-reload` copies files without changing the enabled state. |
 | `backups` | List local pre-deploy backups. |
 
 ### `omd android <cmd>`
 
 | Command | What it does |
 |---|---|
-| `setup [--backend emulator\|container]` | Install and boot a verified Android runtime and Obsidian; the container backend supports isolated no-KVM Linux hosts. |
+| `setup [--backend emulator\|container]` | Install and boot a verified Android runtime and Obsidian; the container backend supports isolated no-KVM Linux hosts. See [Android prerequisites](#android-prerequisites) for its flags and variables. |
 | `pages` | List CDP targets. |
 | `eval "<js>"` / `eval --probe <file\|name>` | Evaluate JS over CDP (awaitPromise by default; `--no-await` to disable). |
 | `diagnose [--plugin <id>]` | Report runtime state; with `--plugin`, add that plugin's state. |
 | `deploy --plugin <id> --repo <path> --vault-path <abs>` | `adb push` the build to `<vault-path>/.obsidian/plugins/<id>`, then reload. |
 | `provision [--plugin <id> --repo <path>] [--open] [--remove]` | Create a scratch vault with an `.obsidian` skeleton (optionally deploy a plugin), open it, or tear it down. See [Provision](#provisioning-a-scratch-vault). |
 | `verify --plugin <id> --repo <path> [--probe <file\|name>]...` | The complete verification loop in one command. See [Verify](#the-verify-loop). |
-| `reload --plugin <id>` | Run `setEnable(true)`, then disable and re-enable the plugin. Exits 2 if the plugin is disabled or has no instance. |
+| `reload --plugin <id>` | Run `setEnable(true)`, then disable and re-enable the plugin. Exits 2 unless the plugin ends up enabled and instantiated. |
 | `logs [--seconds N] [--json]` | Stream logcat lines matching Obsidian, WebView, Chromium, fatal or crash. With `--json`, emit one `{"event":"logcat","line":"..."}` object per line. |
 
 `deploy` derives the build files from `--repo` (`main.js` at the repo root or
@@ -261,10 +284,10 @@ omd android provision --open
 omd ios provision --open
 
 # Provision WITH a plugin already deployed + enabled, seeding its data.json.
-omd android provision --plugin metaedit --repo ~/Developer/metaedit \
+omd android provision --plugin my-plugin --repo ../my-plugin \
   --data ./seed.json --open
 # ...then instantiate it (disables Restricted Mode on Android):
-omd android reload --plugin metaedit
+omd android reload --plugin my-plugin
 
 # Tear the scratch vault back down.
 omd android provision --remove
@@ -328,10 +351,10 @@ transport, one structured JSON summary:
 
 ```bash
 omd ios verify \
-  --plugin quickadd \
-  --repo ~/Developer/quickadd \
+  --plugin my-plugin \
+  --repo ../my-plugin \
   --probe core_smoke \
-  --probe ./probes/mobile-date-parser.js \
+  --probe ./probes/my_check.js \
   --logs-seconds 10 \
   --cleanup
 ```
@@ -398,7 +421,7 @@ Everything prints JSON to stdout, and exit codes are meaningful:
   with `--json` it is a `{"ok": false, "error": "..."}` object.
 - **`2`** - the command ran but the result is a failure: an `eval`/probe that
   returned `{ "ok": false, ... }`, or a `deploy`/`reload` where the plugin
-  didn't instantiate.
+  didn't end up enabled and instantiated.
 
 So a probe doubles as a CI/agent gate:
 
@@ -417,7 +440,8 @@ multi-statement probes work despite WebKit's `runtime_evaluate` quirks.
 
 `examples/` holds the original plugin-specific scratch scripts (the PodNotes OOM
 campaign, provider surveys, the Waypoint watcher-storm validator). They predate
-the CLI and are kept as recipes; see `examples/README.md`.
+the CLI and are kept as recipes. `examples/README.md` describes each one and
+what the Android trace showed about the OOM.
 
 ## Development
 
@@ -462,20 +486,5 @@ uv run --locked --extra ios pytest -q
   `/sdcard/Android/data/md.obsidian/files/<vault>`; a `/sdcard/Documents/<vault>`
   scratch vault is easier to `adb push` into. Pass the absolute path via
   `--vault-path`.
-- **Don't pin a well-known CDP port.** Electron apps (Griply!) squat on 9222;
+- **Don't pin a well-known CDP port.** Other Electron apps often use 9222, so
   `omd` lets adb pick a free port for each command instead.
-
-### What the Android trace settled (2026-06)
-
-In a **clean** vault the streamed download is memory-clean on Android -
-`appendBinary` is O(1), JS heap stays flat (~22 MB) through a 47-155 MB download,
-no crash. That clean-vault result is also what made the real bug *hard* to see:
-the reported crash only reproduces with a **vault-watcher plugin installed**.
-Appending each chunk to the final vault path fires ~1 create + ~11 modify events
-on the growing file; Waypoint (and any `vault.on('modify')` plugin - Dataview,
-Obsidian Git) calls `cachedRead` on each event with no extension filter, loading
-the growing media file into memory over and over -> OOM. PodNotes 2.17.2 fixes it
-by streaming to a dot-prefixed temp (which Obsidian keeps out of the file index,
-so it fires zero watcher events) then `adapter.rename`-ing it into place. The
-`examples/android_waypoint_validate.py` recipe measured the event count drop from
-~12 to 1 and the crash disappearing with Waypoint enabled.
