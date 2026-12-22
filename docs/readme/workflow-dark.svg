@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="520" height="500" viewBox="0 0 520 500">
+  <title>How omd reaches a phone</title>
+  <desc>omd runs on your computer. Over USB it reaches an iPhone, using the Web Inspector for diagnose, eval, reload and logs, and file transfer for deploy. Over adb it reaches an Android phone or emulator, using DevTools for diagnose, eval and reload, and adb for deploy and logs.</desc>
+  <g fill="none" stroke="#A5AFB9" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="130" y="12" width="260" height="78" rx="12"/>
+    <path d="M200 90V98A18 18 0 0 1 182 116H144A18 18 0 0 0 126 134V164m-7 -7 7 7 7 -7"/>
+    <path d="M320 90V98A18 18 0 0 0 338 116H376A18 18 0 0 1 394 134V164m-7 -7 7 7 7 -7"/>
+    <rect x="16" y="172" width="220" height="316" rx="28"/>
+    <rect x="284" y="172" width="220" height="316" rx="28"/>
+  </g>
+  <rect x="104" y="185" width="44" height="11" rx="5.5" fill="#A5AFB9"/>
+  <circle cx="394" cy="190.5" r="5.5" fill="#A5AFB9"/>
+  <g font-family="Inter, Arial, sans-serif" text-anchor="middle">
+    <text x="260" y="42" font-size="20" fill="#A5AFB9">Your computer</text>
+    <text x="260" y="73" font-size="24" font-weight="600" fill="#FF9360" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">omd</text>
+    <text x="108" y="144" font-size="20" fill="#A5AFB9" text-anchor="end">USB</text>
+    <text x="412" y="144" font-size="20" fill="#A5AFB9" text-anchor="start">adb</text>
+    <text x="126" y="236" font-size="27" font-weight="600" fill="#F1F4F7">iPhone</text>
+    <text x="126" y="284" fill="#FF9360" font-size="21" font-weight="600">Web Inspector</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" fill="#F1F4F7">
+      <text x="126" y="318">diagnose · eval</text>
+      <text x="126" y="348">reload · logs</text>
+    </g>
+    <path d="M46 378H206" stroke="#3A434D" stroke-width="1.5"/>
+    <text x="126" y="414" fill="#FF9360" font-size="21" font-weight="600">File transfer</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" fill="#F1F4F7">
+      <text x="126" y="448">deploy</text>
+    </g>
+    <text x="394" y="236" font-size="27" font-weight="600" fill="#F1F4F7">Android</text>
+    <text x="394" y="284" fill="#FF9360" font-size="21" font-weight="600">DevTools</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" fill="#F1F4F7">
+      <text x="394" y="318">diagnose · eval</text>
+      <text x="394" y="348">reload</text>
+    </g>
+    <path d="M314 378H474" stroke="#3A434D" stroke-width="1.5"/>
+    <text x="394" y="414" fill="#FF9360" font-size="21" font-weight="600">adb</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="19" fill="#F1F4F7">
+      <text x="394" y="448">deploy · logs</text>
+    </g>
+  </g>
+</svg>
