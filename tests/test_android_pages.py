@@ -1,5 +1,6 @@
 """Which CDP target is Obsidian: sidebars and dead pages must never be picked."""
 
+import asyncio
 import json
 
 import pytest
@@ -105,6 +106,13 @@ def test_several_live_obsidian_pages_are_refused_rather_than_guessed():
 )
 def test_other_web_pages_are_not_obsidian(url):
     assert "No live Obsidian page" in refusal(target(url, attached=True, empty=False))
+
+
+def test_a_busy_page_gets_the_callers_time_limit_to_list_targets():
+    with cdp_server(lambda _expr: 2, listing_delay=0.5) as port:
+        assert asyncio.run(android.ev(port, "1+1", eval_timeout=5)) == 2
+        with pytest.raises(DeviceError, match="timed out"):
+            asyncio.run(android.ev(port, "1+1", eval_timeout=0.1))
 
 
 def test_pages_marks_the_selected_page(monkeypatch, tmp_path, capsys):

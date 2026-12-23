@@ -380,8 +380,8 @@ def test_ev_raises_on_a_cdp_protocol_error(monkeypatch):
         "id": 1,
         "error": {"code": -32000, "message": "Execution context was destroyed."},
     }
-    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
-    monkeypatch.setattr(android, "_cdp_connect", lambda _url: _FakeSocket([error]))
+    monkeypatch.setattr(android, "discover_page_ws", lambda *_args: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda *_args: _FakeSocket([error]))
     with pytest.raises(RuntimeError, match="Execution context was destroyed"):
         asyncio.run(android.ev(9333, "1"))
 
@@ -444,8 +444,8 @@ def test_adb_shell_quotes_paths_with_spaces():
 def test_buffered_events_cannot_starve_eval_timeout(monkeypatch):
     # A websocket with queued frames can complete recv() without yielding.
     socket = _FakeSocket([{"method": "event"}] * 5 + [{"id": 1, "result": {}}])
-    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
-    monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
+    monkeypatch.setattr(android, "discover_page_ws", lambda *_args: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda *_args: socket)
     with pytest.raises(TimeoutError):
         asyncio.run(android.ev(9333, "pending()", eval_timeout=0))
 
@@ -465,8 +465,8 @@ def test_logs_json_streams_only_matching_logcat_records(monkeypatch, tmp_path, c
 def test_eval_timeout_reports_one_cli_error(monkeypatch, tmp_path, capsys):
     FakeAdb(tmp_path, monkeypatch)
     socket = _FakeSocket([{"method": "event"}, {"id": 1, "result": {}}])
-    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
-    monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
+    monkeypatch.setattr(android, "discover_page_ws", lambda *_args: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda *_args: socket)
     try:
         result = main(["android", "eval", "--timeout", "0", "pending()"])
     except TimeoutError:

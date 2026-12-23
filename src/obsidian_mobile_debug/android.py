@@ -232,13 +232,18 @@ def open_device(args: argparse.Namespace) -> AndroidDevice:
     )
 
 
-def cdp_targets(port: int) -> list[dict[str, Any]]:
+def cdp_targets(port: int, timeout: float = EVAL_TIMEOUT) -> list[dict[str, Any]]:
+    """Every DevTools target of the app.
+
+    The WebView answers from the app's UI thread, so a busy page delays this as
+    long as it delays an evaluation, and callers give both the same limit.
+    """
     import urllib.request
 
     # CDP is an adb-forwarded loopback port, never reachable via a proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        return json.load(opener.open(f"http://localhost:{port}/json", timeout=10))
+        return json.load(opener.open(f"http://localhost:{port}/json", timeout=timeout))
     except Exception as exc:
         raise DeviceError(
             f"Could not read the CDP target list on localhost:{port}: {exc}\n"
@@ -314,17 +319,17 @@ def select_obsidian_page(targets: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
-def discover_page_ws(port: int) -> tuple[str, str]:
-    page = select_obsidian_page(cdp_targets(port))
+def discover_page_ws(port: int, timeout: float = EVAL_TIMEOUT) -> tuple[str, str]:
+    page = select_obsidian_page(cdp_targets(port, timeout))
     return page["webSocketDebuggerUrl"], page["url"]
 
 
 # ---------- shared CDP eval ----------
-def _cdp_connect(ws_url: str) -> Any:
+def _cdp_connect(ws_url: str, timeout: float = EVAL_TIMEOUT) -> Any:
     from websockets.asyncio.client import connect
 
     # Same loopback port as cdp_targets: never via a proxy.
-    return connect(ws_url, max_size=None, open_timeout=20, proxy=None)
+    return connect(ws_url, max_size=None, open_timeout=timeout, proxy=None)
 
 
 async def ev(
@@ -334,8 +339,8 @@ async def ev(
     eval_timeout: float = EVAL_TIMEOUT,
     await_promise: bool = True,
 ) -> Any:
-    ws_url, _url = discover_page_ws(port)
-    async with _cdp_connect(ws_url) as ws:
+    ws_url, _url = discover_page_ws(port, eval_timeout)
+    async with _cdp_connect(ws_url, eval_timeout) as ws:
         return await _evaluate(ws, expr, eval_timeout, await_promise)
 
 
@@ -462,8 +467,8 @@ async def ev_with_console(
     the raised exception.
     """
     events = events if events is not None else []
-    ws_url, _url = discover_page_ws(port)
-    async with _cdp_connect(ws_url) as ws:
+    ws_url, _url = discover_page_ws(port, eval_timeout)
+    async with _cdp_connect(ws_url, eval_timeout) as ws:
         value = await _evaluate(ws, expr, eval_timeout, True, events)
         if drain_seconds:
             with contextlib.suppress(TimeoutError):

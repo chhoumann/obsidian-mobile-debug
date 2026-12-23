@@ -8,6 +8,7 @@ with only the device itself simulated.
 import contextlib
 import json
 import threading
+import time
 from http import HTTPStatus
 
 ADB_SCRIPT = """#!/bin/sh
@@ -76,7 +77,7 @@ OBSIDIAN_PAGE = {
 
 
 @contextlib.contextmanager
-def cdp_server(evaluate, targets=(OBSIDIAN_PAGE,)):
+def cdp_server(evaluate, targets=(OBSIDIAN_PAGE,), listing_delay=0.0):
     """CDP targets whose Runtime.evaluate answers with ``evaluate(expression)``.
 
     Target ``n`` listens on ``/devtools/page/<n>``.
@@ -86,6 +87,7 @@ def cdp_server(evaluate, targets=(OBSIDIAN_PAGE,)):
 
     def process_request(connection, request):
         if request.path == "/json":
+            time.sleep(listing_delay)
             base = f"ws://127.0.0.1:{connection.local_address[1]}/devtools/page"
             listing = [
                 {**target, "webSocketDebuggerUrl": f"{base}/{index}"}
