@@ -535,10 +535,10 @@ with --ephemeral, on a throwaway emulator.""",
     p = android_sub.add_parser(
         "screenshot",
         parents=[common, _device_parent("adb serial")],
-        help="save the screen as a PNG while Obsidian is in front",
-        description="Save the screen as a PNG once Obsidian is in front and has drawn "
-        "something. Android captures the whole display, so anything drawn over "
-        "Obsidian is in the picture too.",
+        help="save the screen as a PNG while it shows only Obsidian",
+        description="Save the screen as a PNG once Obsidian is the only app on it and "
+        "has drawn something. Android captures the whole display, so the status bar, "
+        "keyboard and notifications are in the picture too.",
     )
     p.add_argument("file", help="PNG file to write")
 

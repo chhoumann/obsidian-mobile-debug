@@ -83,6 +83,10 @@ DEVICE_HINT = (
 
 # How Android titles the "isn't responding" dialog for its own System UI.
 SYSTEM_UI_STALLED = "Application Not Responding: com.android.systemui"
+# Everything on screen: the focus, then display and owner of each app window.
+SHOWN_COMMAND = (
+    "dumpsys window visible-apps | grep -E 'mCurrentFocus=|mSession=|package='"
+)
 # As long as a vault switch may take: until it settles, frames can be blank.
 SCREEN_TIMEOUT = VAULT_SWITCH_TIMEOUT
 # Names the serial of the throwaway emulator a command runs on.
@@ -724,10 +728,19 @@ class AndroidDevice:
         return pushed
 
     # ---------- the screen ----------
-    def _focused_window(self) -> str:
-        return self.adb_out(
-            ["shell", "dumpsys window | grep mCurrentFocus"], check=False
-        )
+    def _shown(self) -> tuple[str, set[str]]:
+        """The focused window, and the packages of every app window on screen."""
+        lines = self.adb_out(["shell", SHOWN_COMMAND], check=False).splitlines()
+        focus = [line.strip() for line in lines if "mCurrentFocus=" in line]
+        packages, display = set(), None
+        for line in lines:
+            if on := re.search(r"mDisplayId=(\d+) .*mSession=", line):
+                display = on[1]
+            # screencap captures display 0; others may show anything.
+            elif display == "0" and (owner := re.search(r"\bpackage=(\S+)", line)):
+                packages.add(owner[1])
+        # An unused display reports no focus.
+        return "\n".join(x for x in focus if not x.endswith("=null")), packages
 
     def _dismiss_system_ui_stall(self) -> None:
         """Tap Wait on Android's own "System UI isn't responding" dialog.
@@ -744,33 +757,38 @@ class AndroidDevice:
             layout,
         )
         # The dialog can close by itself; never tap whatever is behind it.
-        if button and SYSTEM_UI_STALLED in self._focused_window():
+        if button and SYSTEM_UI_STALLED in self._shown()[0]:
             left, top, right, bottom = map(int, button.groups())
             x, y = (left + right) // 2, (top + bottom) // 2
             self.run_adb(["shell", "input", "tap", str(x), str(y)])
 
     def _on_screen(self) -> str | None:
-        """None when Obsidian has the focus, else the window that does."""
-        focus = self._focused_window()
+        """None when Obsidian is the only app on screen, else what is in the way.
+
+        The focus alone is not enough: it moves to Obsidian when a switch starts,
+        while the app before it is still sliding away.
+        """
+        focus, packages = self._shown()
         if SYSTEM_UI_STALLED in focus:
             if self.disposable:
                 self._dismiss_system_ui_stall()
                 return focus
             return 'a "System UI isn\'t responding" dialog (tap Wait on the device)'
-        # dumpsys can list several displays, and an unused one has no focus.
-        windows = [line for line in focus.splitlines() if not line.endswith("=null")]
-        if windows and all(f" {self.bundle}/" in line for line in windows):
-            return None
-        return focus or "no window"
+        if not focus or any(f" {self.bundle}/" not in x for x in focus.splitlines()):
+            return focus or "no focused window"
+        if packages != {self.bundle}:
+            others = ", ".join(sorted(packages - {self.bundle})) or "no app"
+            return f"{others} next to Obsidian"
+        return None
 
     def wait_until_on_screen(self) -> None:
         self._until_shown(lambda: None)
 
     def screenshot(self, path: Path) -> dict[str, Any]:
-        """Save the screen as a PNG while Obsidian is the app in front.
+        """Save the screen as a PNG while Obsidian is the only app on it.
 
         Android captures the whole display, so its bars, the keyboard and
-        anything else drawn over Obsidian are in the picture too.
+        notifications are in the picture too.
         """
         with _writing(path):
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -782,7 +800,7 @@ class AndroidDevice:
     def _rendered_frame(self) -> tuple[int, int, bytes] | str:
         """A frame worth keeping, or what is wrong with the one captured."""
         frame = parse_screencap(self.adb_bytes(["screencap"]))
-        # Another app may have come to the front meanwhile: its pixels go no further.
+        # Another app may have appeared meanwhile: its pixels go no further.
         if in_front := self._on_screen():
             return in_front
         return "a blank frame" if is_blank_frame(*frame) else frame

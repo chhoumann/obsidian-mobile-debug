@@ -261,7 +261,7 @@ omd android eval --probe ./probes/loaded.js
 omd android screenshot shot.png
 ```
 
-It waits until Obsidian is in front and has drawn something, and discards the picture if another app came to the front meanwhile. Android captures the whole display, so the status bar, keyboard, notifications and a split-screen app are in the picture too.
+It waits until Obsidian is the only app on screen and has drawn something, and checks again after the capture. If another app got in the way meanwhile, it discards the picture and tries again. In split screen it stops and names the other app. Android captures the whole display, so the status bar, keyboard and notifications are in the picture too.
 
 ### Capture console errors and crashes
 
@@ -305,7 +305,7 @@ Run each as `omd ios <command>` or `omd android <command>`, and add `--help` to 
 | `verify --ephemeral --plugin <id> --repo <path>` | Android | Test a build on a throwaway emulator. |
 | `emulator [-- <command>]` | Android | Run a command, or your shell, on a throwaway emulator. |
 | `doctor` | Android | Check your machine can run a throwaway emulator. |
-| `screenshot <file>` | Android | Save what Obsidian shows as a PNG. |
+| `screenshot <file>` | Android | Save the screen as a PNG while it shows only Obsidian. |
 | `setup` | Android | Create an emulator with Obsidian that keeps running. |
 
 With several devices attached, pass `--device` or set `OMD_DEVICE` to an iPhone UDID or adb serial. Android also reads `ANDROID_SERIAL`. If you name none, `omd` lists them and stops.

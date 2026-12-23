@@ -91,8 +91,12 @@ def device(command):
                 "  * ServiceRecord{1 u0 md.obsidian/org.chromium.content.app.SandboxedProcessService0:0}\\n"
                 "    app=ProcessRecord{2 3331:webview:sandboxed_process0/u0a209i1}"
             )
-        case ["shell", "dumpsys window | grep mCurrentFocus"]:
-            return "mCurrentFocus=Window{1 u0 md.obsidian/md.obsidian.MainActivity}"
+        case ["shell", command] if command.startswith("dumpsys window"):
+            return (
+                "mCurrentFocus=Window{1 u0 md.obsidian/md.obsidian.MainActivity}\\n"
+                "mDisplayId=0 rootTaskId=8 mSession=Session{1 2:u0a1}\\n"
+                "mOwnerUid=1 showForAllUsers=false package=md.obsidian appop=NONE"
+            )
         case ["forward", "tcp:0", _]:
             return os.environ["OMD_FAKE_CDP_PORT"]
         case ["logcat", "-d", *_]:
