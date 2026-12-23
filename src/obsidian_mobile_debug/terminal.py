@@ -95,29 +95,47 @@ class Command:
         tty.setraw(keyboard, termios.TCSANOW)
         try:
             sources = [keyboard, primary]
+            last_words = None
             while True:
                 ended = self.process.poll() is not None
+                if ended and last_words is None:
+                    last_words = time.monotonic() + 1
                 ready, _, _ = select.select(sources, [], [], 0 if ended else 0.1)
-                if primary in ready:
-                    # Linux reports a terminal nobody has open any more as an error.
-                    with contextlib.suppress(OSError):
-                        output = os.read(primary, 65536)
-                        while output:
-                            output = output[os.write(screen, output) :]
+                output = _read(primary) if primary in ready else b""
+                if output:
+                    _write(screen, output)
+                    # Show the rest of what an ended command said, but do not
+                    # wait for a background job that keeps talking.
+                    if last_words is None or time.monotonic() < last_words:
                         continue
                 if ended:
                     return
+                if primary in ready:  # closed by a command that is still running
+                    time.sleep(0.1)
                 if keyboard in ready:
-                    keys = b""
-                    with contextlib.suppress(OSError):
-                        keys = os.read(keyboard, 4096)
+                    keys = _read(keyboard)
                     if not keys:  # our own terminal is gone
                         return self._close()
-                    os.write(primary, keys)
+                    _write(primary, keys)
         finally:
             signal.signal(signal.SIGWINCH, resized)
             with contextlib.suppress(termios.error):
                 termios.tcsetattr(keyboard, termios.TCSADRAIN, settings)
+
+
+def _read(terminal: int) -> bytes:
+    """What a terminal has to say; nothing once its other end is closed."""
+    try:
+        return os.read(terminal, 65536)
+    except OSError:  # Linux; macOS reports an end of file
+        return b""
+
+
+def _write(terminal: int, data: bytes) -> None:
+    # The other end may close at any time, which the next read reports.
+    with contextlib.suppress(OSError):
+        while data:
+            data = data[os.write(terminal, data) :]
 
 
 def end_session(

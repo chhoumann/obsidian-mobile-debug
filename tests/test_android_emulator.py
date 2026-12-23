@@ -389,7 +389,11 @@ def test_the_shell_works_like_a_terminal_and_ends_with_its_jobs(
     assert_nothing_left(sdk, tmp_path)
 
 
-@pytest.mark.parametrize("job", ["sleep 300 &", "nohup sleep 300 >/dev/null 2>&1 &"])
+@pytest.mark.parametrize(
+    "job",
+    ["sleep 300 &", "nohup sleep 300 >/dev/null 2>&1 &", "yes &"],
+    ids=["job", "nohup", "still-printing"],
+)
 def test_jobs_left_in_the_background_end_with_the_shell(sdk, obsidian, tmp_path, job):
     pid_file = tmp_path / "job"
     with Terminal(sdk) as terminal:
