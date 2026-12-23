@@ -307,18 +307,33 @@ class Terminal:
         return self
 
     def __exit__(self, *_exc):
-        self.process.terminate()  # nothing to stop once the test has passed
-        self.process.wait()
+        self.stop()  # does nothing once the test has passed
         os.close(self.primary)
+
+    def _read(self):
+        if select.select([self.primary], [], [], 0.2)[0]:
+            # Linux reports a terminal nobody has open any more as an error.
+            with contextlib.suppress(OSError):
+                self.output += os.read(self.primary, 4096).decode(errors="replace")
 
     def expect(self, text):
         deadline = time.monotonic() + 30
         while text not in self.output:
-            ready, _, _ = select.select([self.primary], [], [], 1)
             assert time.monotonic() < deadline, f"no {text!r} in {self.output!r}"
-            if ready:
-                self.output += os.read(self.primary, 4096).decode(errors="replace")
+            self._read()
         self.output = self.output.split(text, 1)[1]
+
+    def stop(self):
+        """Send SIGTERM and return the exit code."""
+        self.process.terminate()
+        deadline = time.monotonic() + 30
+        # macOS keeps a process until its terminal output has been read.
+        while self.process.poll() is None:
+            self._read()
+            if time.monotonic() > deadline:
+                self.process.kill()
+                pytest.fail(f"omd did not stop: {self.output!r}")
+        return self.process.returncode
 
     def type(self, keys):
         os.write(self.primary, keys.encode())
@@ -338,14 +353,13 @@ def test_the_shell_works_like_a_terminal_and_ends_with_its_jobs(
         terminal.expect("job-control-41")
         terminal.expect("prompt-42-")
         terminal.type("\x03")  # Ctrl-C at the prompt
-        terminal.expect("^C")
-        # bash may hold the interrupt until the next key.
-        terminal.type("\n")
+        time.sleep(0.5)
+        terminal.type("\n")  # bash may hold the interrupt until the next key
         terminal.expect("prompt-42-")
         terminal.type("echo still-$((40 + 3))\n")
         terminal.expect("still-43")
-        terminal.process.send_signal(signal.SIGTERM)
-        assert terminal.process.wait(30) == 128 + signal.SIGTERM
+        assert terminal.process.poll() is None, "Ctrl-C at the prompt ended omd"
+        assert terminal.stop() == 128 + signal.SIGTERM
     assert not still_running(int(pid_file.read_text())), "a shell job was orphaned"
     assert_nothing_left(sdk, tmp_path)
 
