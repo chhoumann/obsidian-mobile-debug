@@ -18,15 +18,10 @@ import argparse
 import json
 import os
 import sys
-from pathlib import Path
 
 from . import __version__
 
 DEFAULT_BUNDLE = "md.obsidian"
-
-
-def _path(value: str) -> Path:
-    return Path(value).expanduser()
 
 
 def _json_parent() -> argparse.ArgumentParser:
@@ -527,7 +522,7 @@ with --ephemeral, on a throwaway emulator.""",
     _add_emulator_args(p)
     p.add_argument(
         "--screenshot-dir",
-        type=_path,
+        metavar="DIR",
         help="save a PNG at the start, once the plugin loads, and after each probe",
     )
     _add_verify_args(p)
@@ -539,12 +534,13 @@ with --ephemeral, on a throwaway emulator.""",
 
     p = android_sub.add_parser(
         "screenshot",
-        parents=[common, android_common],
-        help="save what Obsidian shows as a PNG",
-        description="Save what Obsidian shows as a PNG. Waits until Obsidian is on "
-        "screen and has drawn something.",
+        parents=[common, _device_parent("adb serial")],
+        help="save the screen as a PNG while Obsidian is in front",
+        description="Save the screen as a PNG once Obsidian is in front and has drawn "
+        "something. Android captures the whole display, so anything drawn over "
+        "Obsidian is in the picture too.",
     )
-    p.add_argument("file", type=_path, help="PNG file to write")
+    p.add_argument("file", help="PNG file to write")
 
     p = android_sub.add_parser(
         "doctor",

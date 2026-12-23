@@ -1,12 +1,14 @@
 """SDK discovery and the doctor: every problem comes with the command that fixes it."""
 
 import json
+import threading
 import urllib.error
 
 import pytest
+from fake_cdp import FakeAdb
 from fake_sdk import FakeSdk
 
-from obsidian_mobile_debug import android_sdk, android_setup
+from obsidian_mobile_debug import android, android_sdk, android_setup
 from obsidian_mobile_debug.cli import main
 
 
@@ -160,3 +162,81 @@ def test_sdk_only_setup_installs_without_booting(monkeypatch, capsys, home):
     assert main(["android", "setup", "--sdk-only", "--sdk", "/chosen"]) == 0
     assert json.loads(capsys.readouterr().out)["sdkRoot"] == "/chosen"
     assert str(installed[0].sdk_root) == "/chosen"
+
+
+@pytest.mark.parametrize(
+    ("tool", "name"), [("adb", "platform-tools"), ("emulator", "emulator")]
+)
+def test_doctor_fails_a_tool_that_does_not_run(sdk, capsys, tool, name):
+    (sdk.state / f"{tool}-broken").touch()
+    code, checks = doctor(capsys, sdk)
+    assert code == 2, f"doctor called a broken {tool} ok"
+    assert checks[name]["status"] == "fail"
+    assert "does not run" in checks[name]["detail"]
+    assert "--uninstall" in checks[name]["fix"] and name in checks[name]["fix"]
+
+
+def test_doctor_fails_a_tool_that_cannot_be_executed(sdk, capsys):
+    sdk.adb.chmod(0o644)
+    code, checks = doctor(capsys, sdk)
+    assert code == 2 and checks["platform-tools"]["status"] == "fail"
+
+
+def test_apksigner_installs_into_a_managed_sdk_that_lacks_it(home, tmp_path):
+    managed = FakeSdk(tmp_path)
+    target = tmp_path / "state/android-sdk"
+    target.parent.mkdir()
+    managed.root.rename(target)
+    _sdk, apksigner = android_sdk.ready_sdk(str(target))
+    assert apksigner == target / "build-tools/34.0.0/apksigner"
+
+
+def test_concurrent_first_runs_install_apksigner_once(sdk):
+    found, errors = [], []
+
+    def first_run():
+        try:
+            found.append(android_sdk.ready_sdk(str(sdk.root))[1])
+        except Exception as exc:  # noqa: BLE001 - reported by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=first_run) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == [], "concurrent installs collided"
+    assert len(found) == 3
+    assert len((sdk.state / "installs").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["doctor", "--json", "--sdk", "~omd-nosuchuser"],
+        ["doctor", "--json", "--apk", "~omd-nosuchuser/o.apk"],
+        ["screenshot", "--json", "~omd-nosuchuser/shot.png"],
+    ],
+)
+def test_an_unknown_home_directory_is_a_plain_error(
+    home, monkeypatch, tmp_path, capsys, command
+):
+    FakeAdb(tmp_path, monkeypatch)
+    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    assert main(["android", *command]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert "~omd-nosuchuser" in error and "no such user" in error
+
+
+def test_doctor_prints_a_shared_fix_once(sdk, capsys):
+    sdk.sdkmanager.unlink()
+    sdk.adb.unlink()
+    sdk.emulator.unlink()
+    assert main(["android", "doctor", *sdk.flags]) == 2
+    fix = f"omd android setup --sdk-only --sdk {sdk.root}"
+    assert capsys.readouterr().out.count(fix) == 1
+
+
+def test_doctor_prints_no_placeholder_a_shell_would_misread(sdk, capsys):
+    main(["android", "doctor", *sdk.flags])
+    assert "<" not in capsys.readouterr().out

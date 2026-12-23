@@ -35,6 +35,8 @@ args = sys.argv[1:]
 
 EMULATOR = """
 if args == ["-version"]:
+    if (state / "emulator-broken").exists():
+        sys.exit("emulator: missing libstdc++")
     print("Android emulator version 37.1.11.0 (build_id 1)")
 elif args == ["-accel-check"]:
     print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
@@ -97,15 +99,28 @@ def device(command):
             return "E AndroidRuntime: FATAL EXCEPTION: main"
         case ["push", local, remote]:
             shutil.copy(local, state / remote.replace("/", "_"))
+        case ["shell", "stat", "-c", "%s", remote]:
+            return str((state / remote.replace("/", "_")).stat().st_size)
         case ["shell", "sha256sum", remote]:
             data = (state / remote.replace("/", "_")).read_bytes()
             return f"{hashlib.sha256(data).hexdigest()}  {remote}"
     return ""
 
+with open(state / "adb-calls", "a") as log:
+    print(*args, file=log)
 if args == ["version"]:
+    if (state / "adb-broken").exists():
+        sys.exit("adb: cannot execute")
     print("Android Debug Bridge version 1.0.41\\nVersion 37.0.1-1")
 elif args[0] == "serve":
     listen(int(args[1]))
+    signal.pause()
+elif "nodaemon" in args:
+    (state / "server.json").write_text(json.dumps({"args": args, "env": dict(os.environ)}))
+    reply = int(args[args.index("--reply-fd") + 1])
+    listen(int(os.environ["ANDROID_ADB_SERVER_PORT"]))
+    os.write(reply, b"OK\\n")
+    os.close(reply)
     signal.pause()
 elif args[-1] == "start-server":
     (state / "server.json").write_text(json.dumps({"args": args, "env": dict(os.environ)}))
@@ -126,10 +141,19 @@ elif args[0] == "-s":
 TOOL = """
 if args == ["--version"]:
     print("12.0")
+elif args[:2] == ["create", "avd"] and (state / "avd-fails").exists():
+    sys.exit("Error: no space left on device")
 elif any(arg.startswith("build-tools") for arg in args):
     root = pathlib.Path(args[0].split("=", 1)[1])
     assert (root / "licenses/android-sdk-license").is_file(), "license not accepted"
     target = root / "build-tools/34.0.0/apksigner"
+    # Like sdkmanager, two installs at once trip over each other.
+    installing = state / "installing"
+    installing.touch(exist_ok=False)
+    time.sleep(0.5)
+    installing.unlink()
+    with open(state / "installs", "a") as log:
+        print(target, file=log)
     target.parent.mkdir(parents=True)
     shutil.copy(state / "apksigner", target)
 """
@@ -179,6 +203,10 @@ class FakeSdk:
         """Arguments and environment the emulator or adb server started with."""
         return json.loads((self.state / f"{name}.json").read_text())
 
+    def adb_calls(self) -> list[str]:
+        calls = self.state / "adb-calls"
+        return calls.read_text().splitlines() if calls.exists() else []
+
     def device_commands(self) -> list[str]:
         return (self.state / "device-commands").read_text().splitlines()
 
@@ -189,14 +217,14 @@ class FakeSdk:
         """
         pids = [int(pid) for pid in (self.state / "pids").read_text().split()]
         deadline = time.monotonic() + 5
-        while (alive := [pid for pid in pids if _alive(pid)]) and (
+        while (left := [pid for pid in pids if alive(pid)]) and (
             time.monotonic() < deadline
         ):
             time.sleep(0.05)
-        return alive
+        return left
 
 
-def _alive(pid: int) -> bool:
+def alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

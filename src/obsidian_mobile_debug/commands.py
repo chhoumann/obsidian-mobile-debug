@@ -93,8 +93,10 @@ async def cmd_provision(device: Device, args: argparse.Namespace) -> int:
         vault_name, args.plugin, files, data_seed
     )
 
+    # A vault with a corrupt plugin is reported, never opened or trusted.
+    verified = artifacts_verified(provisioned)
     opened: dict[str, Any] | None = None
-    if args.open:
+    if args.open and verified:
 
         async def open_vault(page: Page, identity: dict[str, Any]) -> dict[str, Any]:
             open_path = device.open_path(identity, vault_name)
@@ -116,9 +118,23 @@ async def cmd_provision(device: Device, args: argparse.Namespace) -> int:
             "openVaultHint": prov.open_hint(args.open, args.plugin, device.platform),
         }
     )
-    if not artifacts_verified(provisioned):
-        raise OmdError("At least one pushed plugin file failed byte verification.")
+    if not verified:
+        require_verified(provisioned["plugin"]["pushed"])
     return 0
+
+
+def require_verified(pushed: dict[str, dict[str, Any]]) -> None:
+    """Stop when a pushed file is not the same on the device."""
+    differing = [
+        f"{name} ({entry['bytes']} of {entry['wantBytes']} bytes on the device)"
+        for name, entry in pushed.items()
+        if not entry["ok"]
+    ]
+    if differing:
+        raise OmdError(
+            f"The device's copy differs from your build: {', '.join(differing)}.\n"
+            "Check the free storage on the device, then run the command again."
+        )
 
 
 def artifacts_verified(provisioned: dict[str, Any]) -> bool:

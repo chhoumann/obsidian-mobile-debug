@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from .errors import OmdError
+from .paths import user_path
 
 BUNDLED_PROBES_DIR = Path(__file__).resolve().parent / "probes"
 
@@ -26,7 +27,7 @@ def resolve_probe_path(probe: str) -> Path:
     Resolution order: an existing filesystem path wins; otherwise the reference
     is treated as the name of a bundled probe (with or without the .js suffix).
     """
-    candidate = Path(probe).expanduser()
+    candidate = user_path(probe)
     if candidate.is_file():
         return candidate
 

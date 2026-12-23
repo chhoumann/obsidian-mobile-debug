@@ -224,6 +224,8 @@ class FakeAndroid(android.AndroidDevice):
                 self.pushes.append((local, remote))
                 phone.add(remote)
                 phone.files[remote] = Path(local).read_bytes()
+            case ["shell", "stat", "-c", "%s", _]:
+                out = str(len(phone.files[path]))
             case ["shell", "sha256sum", _]:
                 digest = hashlib.sha256(phone.files[path]).hexdigest()
                 out = f"{digest}  {path}"

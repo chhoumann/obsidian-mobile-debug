@@ -52,6 +52,7 @@ from .device import (
     utc_now_iso,
 )
 from .errors import DeviceError, OmdError
+from .paths import user_path
 from .provision import validate_segment
 
 DEFAULT_BUNDLE = "md.obsidian"
@@ -802,7 +803,7 @@ async def _stage_and_swap(
 
 
 def _load_backup(backup: str | None) -> tuple[Path, dict[str, Any]]:
-    source = Path(backup).expanduser() if backup else latest_backup()
+    source = user_path(backup) if backup else latest_backup()
     manifest_path = source / "backup-manifest.json"
     if not manifest_path.is_file():
         raise OmdError(f"Backup manifest not found: {manifest_path}")

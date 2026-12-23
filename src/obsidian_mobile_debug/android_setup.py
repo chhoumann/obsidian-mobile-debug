@@ -24,12 +24,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .errors import OmdError
+from .paths import user_path
 
 COMMANDLINE_TOOLS_VERSION = "23.0"
 COMMANDLINE_TOOLS_REVISION = "16111833"
@@ -146,7 +147,7 @@ class SetupConfig:
 
 def default_state_dir(environ: Mapping[str, str] = os.environ) -> Path:
     if environ.get("OMD_ANDROID_STATE_DIR"):
-        return Path(environ["OMD_ANDROID_STATE_DIR"]).expanduser()
+        return user_path(environ["OMD_ANDROID_STATE_DIR"])
     cache = Path(environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return cache / "obsidian-mobile-debug"
 
@@ -161,7 +162,7 @@ def default_sdk_root(
 ) -> Path:
     """The SDK setup installs and the runtime commands take adb from."""
     if environ.get("ANDROID_SDK_ROOT"):
-        return Path(environ["ANDROID_SDK_ROOT"]).expanduser()
+        return user_path(environ["ANDROID_SDK_ROOT"])
     homebrew = Path("/opt/homebrew/share/android-commandlinetools")
     if platform.system() == "Darwin" and homebrew.exists():
         return homebrew
@@ -214,16 +215,14 @@ def config_from_args(args: Any) -> SetupConfig:
                 "isolated test host. ADB remains bound to 127.0.0.1."
             )
 
-    state_dir = (
-        Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
-    )
+    state_dir = user_path(args.state_dir) if args.state_dir else default_state_dir()
     sdk_root = (
-        Path(args.sdk_root).expanduser()
+        user_path(args.sdk_root)
         if args.sdk_root
         else default_sdk_root(state_dir=state_dir)
     )
     android_home = (
-        Path(args.android_home).expanduser()
+        user_path(args.android_home)
         if args.android_home
         else state_dir / "android-user"
     )
@@ -238,7 +237,7 @@ def config_from_args(args: Any) -> SetupConfig:
         sdk_root=sdk_root,
         android_home=android_home,
         state_dir=state_dir,
-        apk=Path(args.apk).expanduser().resolve() if args.apk else None,
+        apk=user_path(args.apk).resolve() if args.apk else None,
         acceleration=args.acceleration,
         adb_timeout=args.adb_timeout,
         boot_timeout=args.boot_timeout,
@@ -410,7 +409,23 @@ def ensure_commandline_tools(config: SetupConfig) -> Path:
     return sdkmanager
 
 
+@contextlib.contextmanager
+def sdk_lock(state_dir: Path) -> Generator[None]:
+    """One SDK install at a time; others wait. sdkmanager does not guard itself."""
+    import fcntl
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / "sdk.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def ensure_sdk(config: SetupConfig) -> dict[str, Path]:
+    with sdk_lock(config.state_dir):
+        return _ensure_sdk(config)
+
+
+def _ensure_sdk(config: SetupConfig) -> dict[str, Path]:
     sdkmanager = ensure_commandline_tools(config)
     packages = [
         "platform-tools",

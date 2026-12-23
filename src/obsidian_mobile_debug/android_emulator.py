@@ -18,17 +18,20 @@ import argparse
 import asyncio
 import contextlib
 import os
+import select
 import shutil
 import signal
 import socket
 import subprocess
 import sys
 import time
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from .android import AndroidDevice
+from .android import THROWAWAY_ENV, AndroidDevice
 from .android_sdk import API, Sdk, ready_sdk
 from .android_setup import (
     SetupConfig,
@@ -47,6 +50,7 @@ from .android_setup import (
 from .cli import DEFAULT_BUNDLE
 from .device import current_vault
 from .errors import OmdError
+from .paths import user_path
 
 # An adb server adopts any emulator whose adb port is 5555-5585. Console ports
 # above that keep this one out of the developer's own `adb devices`. 5682 is the
@@ -58,6 +62,8 @@ BOOT_TIMEOUT = 600.0
 # The emulator exits within seconds of SIGTERM; its disk is about to be deleted,
 # so killing it after that loses nothing.
 STOP_TIMEOUT = 30.0
+# What `docker stop` gives a process to finish after SIGTERM.
+CHILD_TIMEOUT = 10.0
 
 
 class Progress:
@@ -96,6 +102,14 @@ class Signals:
         if allowed and self._pending is not None:
             self._armed = False
             raise SystemExit(128 + self._pending)
+
+    @contextlib.contextmanager
+    def paused(self) -> Generator[None]:
+        """Inside ``armed``: make a signal wait until the block is done."""
+        self._armed = False
+        yield
+        self._armed = True
+        self.exit_if_pending()
 
     @contextlib.contextmanager
     def armed(self) -> Generator[None]:
@@ -186,6 +200,14 @@ def _environment(changes: Mapping[str, str | None]) -> Generator[None]:
         os.environ.update(before)
 
 
+def session_path(sdk: Sdk) -> str:
+    """PATH with the SDK's adb first, and this omd for hosts that have none on it."""
+    inherited = os.environ.get("PATH", os.defpath)
+    return os.pathsep.join(
+        [str(sdk.adb.parent), inherited, str(Path(sys.executable).parent)]
+    )
+
+
 def session_environment(
     sdk: Sdk, serial: str, server_port: int, workspace: Path
 ) -> dict[str, str | None]:
@@ -194,9 +216,10 @@ def session_environment(
         "ADB": str(sdk.adb),
         "ANDROID_HOME": str(sdk.root),
         "ANDROID_SDK_ROOT": str(sdk.root),
-        "PATH": f"{sdk.adb.parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}",
+        "PATH": session_path(sdk),
         "ANDROID_SERIAL": serial,
         "OMD_DEVICE": serial,
+        THROWAWAY_ENV: serial,
         "ANDROID_ADB_SERVER_PORT": str(server_port),
         "ANDROID_ADB_LOG_PATH": str(workspace / "adb.log"),
         # Below the first emulator port: this server scans for none, and learns
@@ -234,10 +257,14 @@ def _wait_for_boot(
     adb: Path,
     process: subprocess.Popen[bytes],
     log: Path,
+    server: subprocess.Popen[bytes],
     server_port: int,
 ) -> dict[str, str]:
     deadline = time.monotonic() + BOOT_TIMEOUT
     while True:
+        if server.poll() is not None:
+            # Any adb command would now start a server that adopts USB devices.
+            raise SetupError("The private adb server stopped while Android booted.")
         if process.poll() is not None:
             raise SetupError(
                 f"The emulator exited with code {process.returncode} while booting.\n"
@@ -259,64 +286,152 @@ def _wait_for_boot(
         time.sleep(2)
 
 
-def _stop_emulator(process: subprocess.Popen[bytes]) -> None:
-    """Stop the emulator and any helper it left in its process group."""
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGTERM)
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        process.wait(STOP_TIMEOUT)
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signal.SIGKILL)
+def _group_exists(process: subprocess.Popen[Any]) -> bool:
+    process.poll()  # reap the leader, which would otherwise keep the group alive
+    try:
+        os.killpg(process.pid, 0)
+    except (ProcessLookupError, PermissionError):  # macOS: only zombies are left
+        return False
+    return True
+
+
+def _stop_group(process: subprocess.Popen[Any], timeout: float) -> None:
+    """Stop a process that leads its own group, and everything it started there."""
+    for signum in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signum)
+        deadline = time.monotonic() + timeout
+        while _group_exists(process) and time.monotonic() < deadline:
+            time.sleep(0.05)
     process.wait()
 
 
-def _teardown(
-    process: subprocess.Popen[bytes] | None,
-    adb: Path,
-    ports: tuple[int, ...],
-    workspace: Path,
-) -> dict[str, Any]:
-    if process is not None:
-        _stop_emulator(process)
-    with contextlib.suppress(SetupError):
-        run([adb, "kill-server"], check=False, timeout=STOP_TIMEOUT)
-    # The adb server and the emulator's crash reporter exit moments after they
-    # are told to, and may still hold a port or write a file.
-    deadline = time.monotonic() + STOP_TIMEOUT
-    while True:
-        busy = [port for port in ports if _is_listening(port)]
-        shutil.rmtree(workspace, ignore_errors=True)
-        removed = not workspace.exists()
-        if (removed and not busy) or time.monotonic() > deadline:
-            break
-        time.sleep(0.1)
-    return {
-        "emulatorExitCode": process.returncode if process else None,
-        "portsReleased": [port for port in ports if port not in busy],
-        "portsStillOpen": busy,
-        "workspaceRemoved": removed,
-    }
-
-
-def _start(
-    config: SetupConfig, tools: Sdk, log: Path, environ: Mapping[str, str]
+def _start_adb_server(
+    sdk: Sdk, serial: str, environ: Mapping[str, str], log: Path
 ) -> subprocess.Popen[bytes]:
-    """Start the private adb server, then the emulator that announces itself to it."""
-    run(
-        [tools.adb, "--one-device", config.serial, "start-server"],
-        env=environ,
-        timeout=60,
-    )
+    """Run the private adb server as our own child, so it is ours to stop.
+
+    adb answers on the reply pipe only once it holds the port. If something else
+    took the port first, adb exits instead and that other server is left alone.
+    """
+    reader, writer = os.pipe()
+    with log.open("wb") as output:
+        server = subprocess.Popen(
+            [sdk.adb, "--one-device", serial, "server", "nodaemon"]
+            + ["--reply-fd", str(writer)],
+            env=environ,
+            pass_fds=(writer,),
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    os.close(writer)
+    with open(reader, "rb") as reply:
+        ready = bool(select.select([reply], [], [], STOP_TIMEOUT)[0]) and reply.read(2)
+    if ready != b"OK":
+        _stop_group(server, STOP_TIMEOUT)
+        raise SetupError(
+            f"The private adb server did not start:\n{_log_tail(log)}\n"
+            "Retry. If it fails again, update adb: "
+            + sdk.install_command("platform-tools")
+        )
+    return server
+
+
+def _start_emulator(
+    config: SetupConfig, emulator: Path, log: Path, environ: Mapping[str, str]
+) -> subprocess.Popen[bytes]:
     with log.open("wb") as output:
         return subprocess.Popen(
-            [*emulator_command(config, tools.emulator, "on"), "-no-snapshot"],
+            [*emulator_command(config, emulator, "on"), "-no-snapshot"],
             env=environ,
             stdin=subprocess.DEVNULL,
             stdout=output,
             stderr=subprocess.STDOUT,
-            # Ctrl-C reaches omd alone, which then stops the emulator in order.
+            # Ctrl-C reaches omd alone, which then stops everything in order.
             start_new_session=True,
         )
+
+
+@dataclass
+class Throwaway:
+    """A running throwaway emulator, and everything started for it."""
+
+    serial: str
+    signals: Signals
+    workspace: Path
+    ports: list[int]
+    adb: Path
+    server: subprocess.Popen[bytes] | None = None
+    emulator: subprocess.Popen[bytes] | None = None
+    children: list[Callable[[], None]] = field(default_factory=list)
+
+    def run(self, command: list[str]) -> int:
+        """Run ``command`` to its end; what it leaves behind stops with the emulator."""
+        # An interactive shell needs the terminal's own session for job control.
+        shell = (
+            sys.stdin.isatty()
+            and len(command) == 1
+            and Path(command[0]).name in {"sh", "bash", "zsh", "fish"}
+        )
+        with self.signals.paused():
+            try:
+                process = subprocess.Popen(command, start_new_session=not shell)
+            except OSError as exc:
+                raise OmdError(f"Cannot run {command[0]}: {exc.strerror}") from exc
+            self.children.append(
+                partial(_hang_up if shell else _stop_group, process, CHILD_TIMEOUT)
+            )
+        code = process.wait()
+        # Shells report a child killed by signal n as 128+n.
+        return code if code >= 0 else 128 - code
+
+    def keep_log(self, path: Path) -> bool:
+        """Save Android's log, if there is a device to ask."""
+        # Without our server, adb would start one that adopts USB devices.
+        if not self.emulator or not self.server or self.server.poll() is not None:
+            return False
+        return capture_failure_diagnostics(self.adb, self.serial, path) is not None
+
+    def erase(self) -> dict[str, Any]:
+        """Stop everything, delete the workspace, and report what is left."""
+        for stop in self.children:
+            stop()
+        for process in (self.emulator, self.server):
+            if process:
+                _stop_group(process, STOP_TIMEOUT)
+        if self.server and _is_listening(self.ports[-1]):
+            # Ours is gone, so a command restarted adb on this port meanwhile.
+            with contextlib.suppress(SetupError):
+                run([self.adb, "kill-server"], check=False, timeout=STOP_TIMEOUT)
+        # A process releases its port, and the emulator's crash reporter its
+        # files, moments after it is told to stop.
+        deadline = time.monotonic() + STOP_TIMEOUT
+        while True:
+            busy = [port for port in self.ports if _is_listening(port)]
+            shutil.rmtree(self.workspace, ignore_errors=True)
+            removed = not self.workspace.exists()
+            if (removed and not busy) or time.monotonic() > deadline:
+                break
+            time.sleep(0.1)
+        return {
+            "emulatorExitCode": self.emulator.returncode if self.emulator else None,
+            "portsReleased": [port for port in self.ports if port not in busy],
+            "portsStillOpen": busy,
+            "workspaceRemoved": removed,
+        }
+
+
+def _hang_up(shell: subprocess.Popen[Any], timeout: float) -> None:
+    """End an interactive shell, which ignores SIGTERM but passes SIGHUP to its jobs."""
+    if shell.poll() is None:
+        shell.send_signal(signal.SIGHUP)
+        try:
+            shell.wait(timeout)
+        except subprocess.TimeoutExpired:
+            shell.kill()
+            shell.wait()
 
 
 def _open_obsidian(
@@ -338,7 +453,8 @@ def _open_obsidian(
         run([adb, "-s", config.serial, "shell", *command.split()], timeout=120)
     pid, _socket = install_and_launch(config, adb, apk)
     report["obsidian"] = verify_android_sandbox(config, adb, pid)
-    AndroidDevice(config.serial, config.bundle).wait_until_on_screen()
+    device = AndroidDevice(config.serial, config.bundle, disposable=True)
+    device.wait_until_on_screen()
     progress(f"Obsidian {report['obsidian']['appVersion']} is on screen")
 
 
@@ -350,22 +466,27 @@ def throwaway_emulator(
     bundle: str,
     report: dict[str, Any],
     progress: Progress,
-) -> Generator[str]:
-    """Boot Android 14 with Obsidian on screen; yield its serial, then erase it.
+    command: str | None = None,
+) -> Generator[Throwaway]:
+    """Boot Android 14 with Obsidian on screen, then erase it with the block.
 
     ``report`` fills in as the run proceeds and is complete, teardown included,
-    once the block exits.
+    once the block exits. ``command`` must exist on the session's PATH; it is
+    looked up before anything boots.
     """
     state_dir = default_state_dir()
     progress("Checking the Android SDK")
     tools, apksigner = ready_sdk(sdk)
+    if command and not shutil.which(command, path=session_path(tools)):
+        raise OmdError(f"Command not found: {command}")
     progress("Verifying the Obsidian APK")
     apk_path, report["apk"] = obtain_apk(
-        Path(apk).expanduser().absolute() if apk else None, state_dir, apksigner
+        user_path(apk).absolute() if apk else None, state_dir, apksigner
     )
     with (
         stop_signals() as signals,
         reserve_workspace(state_dir / "throwaway") as (console_port, workspace),
+        contextlib.ExitStack() as environment,
     ):
         config = SetupConfig(
             avd="omd-throwaway",
@@ -379,46 +500,58 @@ def throwaway_emulator(
             console_port=console_port,
         )
         report |= {"serial": config.serial, "systemImage": config.image}
-        server_port = _free_port()
-        log = workspace / "emulator.log"
-        process: subprocess.Popen[bytes] | None = None
-        with _environment(
-            session_environment(tools, config.serial, server_port, workspace)
-        ):
-            try:
-                with signals.armed():
-                    create_avd(config, tools.avdmanager)
-                progress(f"Booting Android 14 ({config.serial})")
-                booting = time.monotonic()
-                # adb and the emulator keep keys, tokens, settings and crash
-                # reports under these.
-                private = {
-                    "HOME": str(workspace),
-                    "TMPDIR": str(workspace),
-                    "ANDROID_EMULATOR_HOME": str(config.android_home),
-                }
-                process = _start(config, tools, log, config.env | private)
-                with signals.armed():
-                    state = _wait_for_boot(config, tools.adb, process, log, server_port)
-                    report["bootSeconds"] = round(time.monotonic() - booting, 1)
-                    report["selinux"] = state["selinux"]
-                    _open_obsidian(config, tools.adb, apk_path, report, progress)
-                    report["readySeconds"] = round(time.monotonic() - booting, 1)
-                    yield config.serial
-            except Exception:
-                # The emulator is about to go, and its log with it.
-                kept = workspace.with_name(f"{console_port}-failure-logcat.txt")
-                if capture_failure_diagnostics(tools.adb, config.serial, kept):
-                    report["failureLogcat"] = str(kept)
-                    progress(f"Kept Android's log: {kept}")
-                raise
-            finally:
-                progress("Stopping the emulator and its adb server")
-                ports = (console_port, console_port + 1, server_port)
-                teardown = _teardown(process, tools.adb, ports, workspace)
-                report["teardown"] = teardown
-                clean = teardown["workspaceRemoved"] and not teardown["portsStillOpen"]
-                progress("Emulator erased" if clean else f"Left behind: {teardown}")
+        ports = [console_port, console_port + 1]
+        session = Throwaway(config.serial, signals, workspace, ports, tools.adb)
+        try:
+            with signals.armed():
+                create_avd(config, tools.avdmanager)
+            progress(f"Booting Android 14 ({config.serial})")
+            booting = time.monotonic()
+            server_port = _free_port()
+            environment.enter_context(
+                _environment(
+                    session_environment(tools, config.serial, server_port, workspace)
+                )
+            )
+            # adb and the emulator keep keys, tokens, settings and crash reports
+            # under these.
+            private = config.env | {
+                "HOME": str(workspace),
+                "TMPDIR": str(workspace),
+                "ANDROID_EMULATOR_HOME": str(config.android_home),
+            }
+            session.server = _start_adb_server(
+                tools, config.serial, private, workspace / "adb-server.log"
+            )
+            ports.append(server_port)
+            log = workspace / "emulator.log"
+            session.emulator = _start_emulator(config, tools.emulator, log, private)
+            with signals.armed():
+                state = _wait_for_boot(
+                    config,
+                    tools.adb,
+                    session.emulator,
+                    log,
+                    session.server,
+                    server_port,
+                )
+                report["bootSeconds"] = round(time.monotonic() - booting, 1)
+                report["selinux"] = state["selinux"]
+                _open_obsidian(config, tools.adb, apk_path, report, progress)
+                report["readySeconds"] = round(time.monotonic() - booting, 1)
+                yield session
+        except Exception:
+            # The emulator is about to go, and its log with it.
+            kept = workspace.with_name(f"{console_port}-failure-logcat.txt")
+            if session.keep_log(kept):
+                report["failureLogcat"] = str(kept)
+                progress(f"Kept Android's log: {kept}")
+            raise
+        finally:
+            progress("Stopping the emulator and its adb server")
+            teardown = report["teardown"] = session.erase()
+            clean = teardown["workspaceRemoved"] and not teardown["portsStillOpen"]
+            progress("Emulator erased" if clean else f"Left behind: {teardown}")
     if not clean:
         raise SetupError(
             f"The run finished, but its emulator was not fully erased: {teardown}\n"
@@ -432,22 +565,27 @@ class ThrowawayAndroid(AndroidDevice):
 
     def __init__(self, args: argparse.Namespace):
         super().__init__(
-            "(not booted)", args.bundle, port=args.port, vault_root=args.vault_root
+            "(not booted)",
+            args.bundle,
+            port=args.port,
+            vault_root=args.vault_root,
+            disposable=True,
         )
         self.args = args
+        self.report: dict[str, Any] = {}
 
     @contextlib.asynccontextmanager
     async def connect(self):
-        report: dict[str, Any] = {}
         with throwaway_emulator(
             sdk=self.args.sdk,
             apk=self.args.apk,
             bundle=self.bundle,
-            report=report,
+            report=self.report,
             progress=Progress(self.args.json),
-        ) as self.serial:
+        ) as session:
+            self.serial = session.serial
             async with super().connect() as evidence:
-                yield {**evidence, "emulator": report}
+                yield {**evidence, "emulator": self.report}
 
 
 # ---------- omd android emulator ----------
@@ -460,25 +598,7 @@ def _resolve_command(words: list[str]) -> list[str]:
                 "  omd android emulator -- omd android diagnose"
             )
         command = [os.environ.get("SHELL", "/bin/sh")]
-    if not shutil.which(command[0]):
-        raise OmdError(f"Command not found: {command[0]}")
     return command
-
-
-def _run_child(command: list[str]) -> int:
-    process = subprocess.Popen(command)
-    try:
-        code = process.wait()
-    except BaseException:
-        process.terminate()
-        try:
-            process.wait(10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait()
-        raise
-    # Shells report a child killed by signal n as 128+n.
-    return code if code >= 0 else 128 - code
 
 
 async def _wait_until_settled(device: AndroidDevice) -> None:
@@ -503,13 +623,15 @@ def cmd_emulator(args: argparse.Namespace) -> int:
             bundle=DEFAULT_BUNDLE,
             report={},
             progress=progress,
-        ) as serial:
+            command=command[0],
+        ) as session:
+            serial = session.serial
             asyncio.run(_wait_until_settled(AndroidDevice(serial, DEFAULT_BUNDLE)))
             progress(
                 f"adb and omd now target {serial}. Running: {' '.join(command)}"
                 + ("" if args.run else "   (exit the shell to erase the emulator)")
             )
-            if code := _run_child(command):
+            if code := session.run(command):
                 raise _CommandFailed(code)
     except _CommandFailed as failed:
         return failed.code

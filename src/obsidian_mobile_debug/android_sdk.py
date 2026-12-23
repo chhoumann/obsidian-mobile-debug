@@ -24,7 +24,9 @@ from .android_setup import (
     host_abi,
     latest_obsidian_asset,
     run,
+    sdk_lock,
 )
+from .paths import user_path
 
 API = 34
 SYSTEM_IMAGE = f"system-images;android-{API};google_apis;{host_abi()}"
@@ -80,6 +82,15 @@ class Sdk:
             )
         return shlex.join([str(self.sdkmanager), f"--sdk_root={self.root}", package])
 
+    def reinstall_command(self, package: str) -> str:
+        # sdkmanager skips a package it lists as installed, even a broken one.
+        if not self.sdkmanager.is_file():
+            return self.install_command(package)
+        remove = shlex.join(
+            [str(self.sdkmanager), f"--sdk_root={self.root}", "--uninstall", package]
+        )
+        return f"{remove} && {self.install_command(package)}"
+
     def _commandline_tool(self, name: str) -> Path:
         latest = self.root / "cmdline-tools" / "latest" / "bin" / name
         if latest.is_file():
@@ -102,10 +113,10 @@ def find_sdk(
 ) -> Sdk | None:
     """The SDK named by --sdk or the environment, else the first standard one."""
     if requested:
-        return Sdk(Path(requested).expanduser().absolute(), "--sdk")
+        return Sdk(user_path(requested).absolute(), "--sdk")
     for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
         if environ.get(name):
-            return Sdk(Path(environ[name]).expanduser().absolute(), f"${name}")
+            return Sdk(user_path(environ[name]).absolute(), f"${name}")
     standard = (
         [
             Path.home() / "Library/Android/sdk",
@@ -122,26 +133,38 @@ def find_sdk(
 
 # ---------- checks ----------
 def _tool_output(*command: str | Path) -> tuple[bool, str]:
-    result = run(command, check=False, timeout=60)
+    try:
+        result = run(command, check=False, timeout=60)
+    except (OSError, SetupError) as exc:
+        return False, str(exc)
     return result.returncode == 0, result.stdout.strip()
 
 
+def _check_package(sdk: Sdk, package: str, tool: Path, flag: str, label: str) -> Check:
+    """Whether one SDK package's tool is there and runs."""
+    if not tool.is_file():
+        return Check(
+            package, "fail", f"{tool.name} is missing", sdk.install_command(package)
+        )
+    ok, output = _tool_output(tool, flag)
+    if not ok:
+        reason = output.splitlines()[-1] if output else "no output"
+        return Check(
+            package,
+            "fail",
+            f"{tool.name} does not run: {reason}",
+            sdk.reinstall_command(package),
+        )
+    version = re.search(rf"{label}ersion (\S+)", output, re.MULTILINE)
+    return Check(package, "ok", version[1] if version else "unknown version")
+
+
 def _check_adb(sdk: Sdk) -> Check:
-    name = "platform-tools"
-    if not sdk.adb.is_file():
-        return Check(name, "fail", "adb is missing", sdk.install_command(name))
-    _ok, output = _tool_output(sdk.adb, "version")
-    version = re.search(r"^Version (\S+)", output, re.MULTILINE)
-    return Check(name, "ok", f"adb {version[1] if version else '(unknown version)'}")
+    return _check_package(sdk, "platform-tools", sdk.adb, "version", "^V")
 
 
 def _check_emulator(sdk: Sdk) -> Check:
-    name = "emulator"
-    if not sdk.emulator.is_file():
-        return Check(name, "fail", "the emulator is missing", sdk.install_command(name))
-    _ok, output = _tool_output(sdk.emulator, "-version")
-    version = re.search(r"emulator version (\S+)", output)
-    return Check(name, "ok", version[1] if version else "unknown version")
+    return _check_package(sdk, "emulator", sdk.emulator, "-version", "emulator v")
 
 
 def _check_commandline_tools(sdk: Sdk) -> Check:
@@ -155,7 +178,7 @@ def _check_commandline_tools(sdk: Sdk) -> Check:
         )
     # Running it also proves a new enough Java is installed.
     ok, output = _tool_output(sdk.sdkmanager, "--version")
-    if ok:
+    if ok and output:
         return Check(name, "ok", output.splitlines()[-1].strip())
     return Check(
         name,
@@ -182,8 +205,8 @@ def _check_acceleration(sdk: Sdk) -> Check:
             return Check(
                 name,
                 "fail",
-                "your user cannot open /dev/kvm",
-                'sudo gpasswd -a "$USER" kvm   (then log out and back in)',
+                "your user cannot open /dev/kvm; after the fix, log out and back in",
+                'sudo gpasswd -a "$USER" kvm',
             )
     if not sdk.emulator.is_file():
         return Check(name, "note", "checked once the emulator is installed")
@@ -234,9 +257,9 @@ def check_sdk(sdk: Sdk | None) -> list[Check]:
             Check(
                 "SDK",
                 "fail",
-                "no Android SDK found (looked at --sdk, ANDROID_HOME, "
-                "ANDROID_SDK_ROOT and the standard locations)",
-                "omd android setup --sdk-only   (or pass --sdk <path>)",
+                "no Android SDK found in ANDROID_HOME, ANDROID_SDK_ROOT or the "
+                "standard locations; pass --sdk if yours is elsewhere",
+                "omd android setup --sdk-only",
             )
         ]
     if not sdk.root.is_dir():
@@ -244,11 +267,9 @@ def check_sdk(sdk: Sdk | None) -> list[Check]:
             Check(
                 "SDK",
                 "fail",
-                f"{sdk.root} (from {sdk.source}) does not exist",
-                "Correct the path, or install an SDK there: "
-                + shlex.join(
-                    ["omd", "android", "setup", "--sdk-only", "--sdk", str(sdk.root)]
-                ),
+                f"{sdk.root} (from {sdk.source}) does not exist; correct the path, "
+                "or install an SDK there",
+                sdk.install_command("cmdline-tools;latest"),
             )
         ]
     return [
@@ -265,7 +286,7 @@ def check_sdk(sdk: Sdk | None) -> list[Check]:
 def check_apk(apk: str | None) -> Check:
     name = "Obsidian APK"
     if apk:
-        path = Path(apk).expanduser()
+        path = user_path(apk)
         if path.is_file():
             return Check(name, "ok", f"{path} (signature checked at install)")
         return Check(name, "fail", f"{path} does not exist", "Correct the --apk path")
@@ -284,10 +305,13 @@ def check_apk(apk: str | None) -> Check:
 
 def _render(checks: list[Check]) -> str:
     lines = []
+    shown: set[str] = set()
     for check in checks:
         label = "FAIL" if check.status == "fail" else check.status
         lines.append(f"  {label:<4}  {check.name:<14}  {check.detail}")
-        if check.fix:
+        # One command can fix several checks.
+        if check.fix and check.fix not in shown:
+            shown.add(check.fix)
             verb = "Fix" if check.status == "fail" else "Or install it yourself"
             lines.append(f"{'':24}{verb}: {check.fix}")
     return "\n".join(lines)
@@ -310,7 +334,7 @@ def doctor(args: Any) -> int:
         )
         print(_render(checks))
         print(
-            f"\nReady: omd android verify --ephemeral{chosen} --plugin <id> --repo ."
+            f"\nReady: omd android verify --ephemeral{chosen} --plugin my-plugin --repo ."
             if ok
             else f"\nNot ready. Run each fix, then: omd android doctor{chosen}"
         )
@@ -332,14 +356,20 @@ def ready_sdk(requested: str | None) -> tuple[Sdk, Path]:
 
 def _install_apksigner(sdk: Sdk) -> Path:
     root = _omd_sdk_root()
-    # sdkmanager installs nothing without the licenses already accepted in `sdk`.
-    shutil.copytree(sdk.root / "licenses", root / "licenses", dirs_exist_ok=True)
-    result = run(
-        [sdk.sdkmanager, f"--sdk_root={root}", BUILD_TOOLS],
-        check=False,
-        timeout=1800,
-        input_text="",
-    )
+    with sdk_lock(default_state_dir()):
+        if sdk.apksigner:  # another run installed it while this one waited
+            return sdk.apksigner
+        if sdk.root.resolve() != root.resolve():
+            # sdkmanager installs nothing without the licenses accepted in `sdk`.
+            shutil.copytree(
+                sdk.root / "licenses", root / "licenses", dirs_exist_ok=True
+            )
+        result = run(
+            [sdk.sdkmanager, f"--sdk_root={root}", BUILD_TOOLS],
+            check=False,
+            timeout=1800,
+            input_text="",
+        )
     # sdkmanager exits 0 even when it refuses to install a package.
     if sdk.apksigner is None:
         reason = result.stdout.strip().splitlines()[-1:] or ["no output"]

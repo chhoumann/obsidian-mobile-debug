@@ -6,10 +6,11 @@ import subprocess
 import zlib
 
 import pytest
-from fake_phone import SCRATCH, FakeAndroid, FakePhone, outcome
+from fake_cdp import FakeAdb
+from fake_phone import FakeAndroid, FakePhone, outcome
 
 from obsidian_mobile_debug import android, verify
-from obsidian_mobile_debug.cli import build_parser
+from obsidian_mobile_debug.cli import build_parser, main
 from obsidian_mobile_debug.errors import DeviceError
 
 OBSIDIAN = "mCurrentFocus=Window{1 u0 md.obsidian/md.obsidian.MainActivity}"
@@ -35,8 +36,9 @@ RENDERED = frame((12,))
 class Screen(FakeAndroid):
     """Successive answers for the focused window and the captured frame."""
 
-    def __init__(self, focus=(OBSIDIAN,), frames=(RENDERED,)):
-        super().__init__(FakePhone(None, set()))
+    def __init__(self, focus=(OBSIDIAN,), frames=(RENDERED,), disposable=True):
+        super().__init__(FakePhone(None, set(), plugins=("demo-plugin",)))
+        self.disposable = disposable
         self.focus, self.frames = list(focus), list(frames)
 
     def run_adb(self, args, *, check=True):
@@ -112,6 +114,60 @@ def test_another_app_on_screen_is_never_captured(monkeypatch, tmp_path):
     assert not (tmp_path / "shot.png").exists()
 
 
+OTHER_APP = "mCurrentFocus=Window{3 u0 com.bank/com.bank.Main}"
+
+
+def test_a_frame_is_discarded_when_another_app_took_over_during_the_capture(tmp_path):
+    bank, obsidian = frame((8,)), frame((12,))
+    screen = Screen(
+        focus=[OBSIDIAN, OTHER_APP, OTHER_APP, OBSIDIAN], frames=[bank, obsidian]
+    )
+    screen.screenshot(tmp_path / "shot.png")
+    assert decode(tmp_path / "shot.png") == obsidian[16:], "omd saved another app"
+
+
+def test_a_personal_device_is_never_tapped(monkeypatch, tmp_path):
+    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    screen = Screen(focus=[STALLED], disposable=False)
+    with pytest.raises(DeviceError) as excinfo:
+        screen.screenshot(tmp_path / "shot.png")
+    assert screen.taps == [], "omd tapped on a device it does not own"
+    assert "tap Wait on the device" in str(excinfo.value)
+
+
+def test_only_the_throwaway_emulators_own_commands_may_tap(monkeypatch, tmp_path):
+    FakeAdb(tmp_path, monkeypatch, devices=("R58M", "emulator-5586"))
+    monkeypatch.setenv("OMD_THROWAWAY_DEVICE", "emulator-5586")
+
+    def opened(serial):
+        args = build_parser().parse_args(
+            ["android", "screenshot", "--device", serial, "x.png"]
+        )
+        return android.open_device(args)
+
+    assert opened("emulator-5586").disposable is True
+    assert opened("R58M").disposable is False
+
+
+def test_screenshot_reports_a_path_it_cannot_write(monkeypatch, tmp_path, capsys):
+    FakeAdb(tmp_path, monkeypatch)
+    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    (tmp_path / "README.md").touch()
+    path = tmp_path / "README.md/shot.png"
+    assert main(["android", "screenshot", "--json", str(path)]) == 1
+    error = json.loads(capsys.readouterr().err)["error"]
+    assert f"Cannot write {path}" in error
+
+
+def test_verify_checks_the_screenshot_directory_first(tmp_path, capsys):
+    (tmp_path / "taken").touch()
+    screen = Screen()
+    args = verify_args(tmp_path, "--screenshot-dir", str(tmp_path / "taken/shots"))
+    result = outcome(android.cmd_verify(screen, args))
+    assert "Cannot write" in str(result)
+    assert screen.calls == [], "verify started before it could save screenshots"
+
+
 def test_a_stalled_system_ui_is_told_to_wait(tmp_path):
     screen = Screen(focus=[STALLED, STALLED, OBSIDIAN])
     screen.screenshot(tmp_path / "shot.png")
@@ -142,13 +198,16 @@ def test_an_unusable_capture_is_an_error():
 
 
 # ---------- verify ----------
+BUILD = {"main": "main.js", "manifest": "manifest.json"}
+
+
 def verify_args(tmp_path, *extra):
     main, manifest = tmp_path / "main.js", tmp_path / "manifest.json"
-    main.write_text("// plugin")
+    main.write_text("// a plugin build")
     manifest.write_text("{}")
     build = ["--main", str(main), "--manifest", str(manifest)]
     return build_parser().parse_args(
-        ["android", "verify", "--plugin", "quickadd", *build, *extra]
+        ["android", "verify", "--plugin", "demo-plugin", *build, *extra]
     )
 
 
@@ -162,20 +221,62 @@ def test_verify_captures_each_stage_in_order(tmp_path, capsys):
     assert [shot["path"] for shot in shots] == [str(directory / name) for name in names]
 
 
-def test_verify_fails_when_the_device_holds_different_plugin_bytes(tmp_path, capsys):
-    class Corrupting(FakeAndroid):
-        def run_adb(self, args, *, check=True):
-            result = super().run_adb(args, check=check)
-            if args[0] == "push" and args[2].endswith("main.js"):
-                self.phone.files[args[2]] = b"truncated"
-            return result
+class Truncating(FakeAndroid):
+    """A device whose storage keeps only the first 9 bytes of main.js."""
 
-    device = Corrupting(FakePhone(None, set()))
+    def __init__(self):
+        super().__init__(FakePhone(None, set(), plugins=("demo-plugin",)))
+
+    def run_adb(self, args, *, check=True):
+        result = super().run_adb(args, check=check)
+        if args[0] == "push" and args[2].endswith("main.js"):
+            self.phone.files[args[2]] = self.phone.files[args[2]][:9]
+        return result
+
+
+def test_verify_fails_when_the_device_holds_different_plugin_bytes(tmp_path, capsys):
+    device = Truncating()
     assert outcome(verify.run_verify(device, verify_args(tmp_path))) == 2
-    report = json.loads(capsys.readouterr().out)
-    pushed = report["provision"]["plugin"]["pushed"]
-    assert pushed["main.js"]["ok"] is False and pushed["manifest.json"]["ok"] is True
-    assert device.phone.vault_name != SCRATCH, "verify went on with a corrupt build"
+    plugin = json.loads(capsys.readouterr().out)["provision"]["plugin"]
+    assert plugin["pushed"]["main.js"]["ok"] is False
+    assert plugin["pushed"]["manifest.json"]["ok"] is True
+    assert device.phone.vault_name is None, "verify went on with a corrupt build"
+
+
+def test_the_report_counts_the_bytes_on_the_device(tmp_path, capsys):
+    outcome(verify.run_verify(Truncating(), verify_args(tmp_path)))
+    plugin = json.loads(capsys.readouterr().out)["provision"]["plugin"]
+    main_js = plugin["pushed"]["main.js"]
+    assert (main_js["bytes"], main_js["wantBytes"]) == (9, len("// a plugin build"))
+    # Released in v0.3.0.
+    assert plugin["files"] == ["main.js", "manifest.json"]
+
+
+def test_provision_never_opens_or_trusts_a_vault_with_a_corrupt_plugin(
+    tmp_path, capsys
+):
+    from obsidian_mobile_debug.commands import cmd_provision
+
+    device = Truncating()
+    device.phone.all_files_access = False
+    build = [f"--{name}={tmp_path / file}" for name, file in BUILD.items()]
+    verify_args(tmp_path)  # writes the build
+    args = build_parser().parse_args(
+        ["android", "provision", "--open", "--plugin", "demo-plugin", *build]
+    )
+    opened, evaluate = [], device.phone.ev
+
+    def recording(expr):
+        if "location.reload" in expr:
+            opened.append(expr)
+        return evaluate(expr)
+
+    device.phone.ev = recording
+    result = outcome(cmd_provision(device, args))
+    assert opened == [], "omd opened and trusted a vault with a corrupt plugin"
+    assert "main.js" in str(result) and "differs" in str(result)
+    assert device.phone.all_files_access is False
+    assert json.loads(capsys.readouterr().out)["opened"] is None
 
 
 def test_an_interrupted_verify_does_not_report_a_pass(tmp_path, capsys):

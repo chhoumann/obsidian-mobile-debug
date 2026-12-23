@@ -58,7 +58,7 @@ omd android verify --ephemeral --plugin my-plugin --repo . \
   --data seed.json --probe ./probes/works.js --screenshot-dir shots
 ```
 
-To run anything else, put it after `emulator --`. Inside, `adb` and every `omd android` command already point at the emulator, and `omd` exits with your command's exit code.
+To run anything else, put it after `emulator --`. Inside, `adb` and every `omd android` command already point at the emulator, even if `adb` is not on your `PATH`. `omd` exits with your command's exit code, and stops anything the command left running.
 
 ```shell
 omd android emulator -- npm run test:android
@@ -253,7 +253,7 @@ For anything longer, write a probe: a `.js` file holding one expression, usually
 omd android eval --probe ./probes/loaded.js
 ```
 
-`verify` accepts `--probe` more than once, and includes each result and its console output in the report. The bundled [`core_smoke`](src/obsidian_mobile_debug/probes/core_smoke.js) probe works with any plugin.
+`verify` accepts `--probe` more than once, and includes each result and its console output in [its report](#the-verify-report). The bundled [`core_smoke`](src/obsidian_mobile_debug/probes/core_smoke.js) probe works with any plugin.
 
 ### Take a screenshot
 
@@ -261,7 +261,7 @@ omd android eval --probe ./probes/loaded.js
 omd android screenshot shot.png
 ```
 
-It waits until Obsidian is on screen and has drawn something, and never captures another app.
+It waits until Obsidian is in front and has drawn something, and discards the picture if another app came to the front meanwhile. Android captures the whole display, so the status bar, keyboard, notifications and a split-screen app are in the picture too.
 
 ### Capture console errors and crashes
 
@@ -312,6 +312,25 @@ With several devices attached, pass `--device` or set `OMD_DEVICE` to an iPhone 
 
 `pages`, `logs` and `doctor` print plain text unless you add `--json`, which also turns error messages into JSON.
 
+### The `verify` report
+
+`verify` prints one JSON object, also when the run fails.
+
+| Field | What it holds |
+|---|---|
+| `assertions` | `passed`, and `failures` as a list of reasons. |
+| `error` | Only there if the run could not finish. Details are on stderr. |
+| `vault` | The scratch vault's `name` and `path`. |
+| `device` | The device that ran the test. With `--ephemeral`, `device.emulator` adds `apk`, `obsidian`, `bootSeconds`, `readySeconds` and `teardown`, plus `failureLogcat` with the path of Android's log if the run could not finish. |
+| `provision.plugin.pushed` | For each plugin file, `ok` and its size and hash on the device (`bytes`, `sha256`) and in your build (`wantBytes`, `wantSha256`). |
+| `provision.plugin.files` | Android only: the names of the files. |
+| `runtime.plugin` | Whether the plugin is `enabled` and `instantiated`, and its `loadedVersion`. |
+| `probes` | For each probe, `ok`, `result` or `error`, `durationMs` and `console`. |
+| `logs` | Console output from `--logs-seconds`. |
+| `screenshots` | The `path`, `width` and `height` of each picture from `--screenshot-dir`. |
+
+`provision` reports the same `plugin` object at the top level. If a file differs on the device, neither command opens the vault.
+
 ### Exit codes
 
 | Code | Meaning |
@@ -328,6 +347,7 @@ The vault on your phone holds your notes, so `omd` refuses risky writes unless y
 
 - `deploy`, `reload`, `provision` and `verify` write only to vaults with `test`, `scratch`, `debug` or `sandbox` as a word in the name. `--test-vault <name>` allows one more name, and `--confirm-real-vault` allows any.
 - `eval`, `command` and `restore` have no such check. `eval` and `command` act on whichever vault is open.
+- `omd` never taps on your own device. Only on a throwaway emulator does it close Android's "System UI isn't responding" dialog.
 - `deploy` also stops if the vault open in Obsidian is not the one it would write to.
 - On iOS, `deploy` first backs up the plugin's folder to `~/.obsidian-mobile-debug/backups/` (or `OMD_BACKUP_DIR`). Android has no backups, so use a scratch vault there.
 - `provision --remove` and `verify --cleanup` delete a whole vault, including anything you added to it. They accept only `omd-scratch` and names ending in `-omd-scratch`, and no flag overrides that.

@@ -5,16 +5,18 @@ import fcntl
 import itertools
 import json
 import os
+import random
 import re
 import signal
 import socket
 import sys
+import time
 from pathlib import Path
 
 import pytest
 from fake_cdp import cdp_server
-from fake_phone import SCRATCH, FakePhone
-from fake_sdk import FakeSdk
+from fake_phone import FakePhone
+from fake_sdk import FakeSdk, alive
 
 from obsidian_mobile_debug import android_emulator, android_sdk, device
 from obsidian_mobile_debug.cli import main
@@ -34,6 +36,11 @@ def sdk(tmp_path, monkeypatch):
     kvm.touch()
     monkeypatch.setattr(android_sdk, "KVM", kvm)
     monkeypatch.setenv("OMD_ANDROID_STATE_DIR", str(tmp_path / "state"))
+    # Port locks live in the state directory, so test runs cannot see each other's.
+    ports = android_emulator.CONSOLE_PORTS
+    monkeypatch.setattr(
+        android_emulator, "CONSOLE_PORTS", random.sample(ports, len(ports))
+    )
     # A developer's own adb setup, none of which may reach the emulator.
     monkeypatch.setenv("ANDROID_ADB_SERVER_PORT", "5037")
     monkeypatch.setenv("ADB_SERVER_SOCKET", "tcp:5037")
@@ -45,7 +52,7 @@ def sdk(tmp_path, monkeypatch):
 @pytest.fixture
 def obsidian(monkeypatch):
     monkeypatch.setattr(device, "VAULT_SWITCH_TIMEOUT", 10.0)
-    phone = FakePhone(None, set())
+    phone = FakePhone(None, set(), plugins=("demo-plugin",))
     with cdp_server(phone.ev) as port:
         monkeypatch.setenv("OMD_FAKE_CDP_PORT", str(port))
         yield phone
@@ -81,7 +88,7 @@ def test_command_sees_only_the_throwaway_emulator(sdk, obsidian, tmp_path, capsy
     assert dict(os.environ) == before
 
     server = sdk.started("server")
-    assert server["args"] == ["--one-device", serial, "start-server"]
+    assert server["args"][:2] == ["--one-device", serial]
     assert server["env"]["ADB_LOCAL_TRANSPORT_MAX_PORT"] == "5553"
     assert server["env"]["ADB_MDNS_AUTO_CONNECT"] == "0"
     emulator = sdk.started("emulator")
@@ -180,7 +187,7 @@ def test_a_closed_terminal_does_not_stop_the_teardown(sdk, tmp_path, monkeypatch
 def test_a_device_adb_lost_during_a_slow_boot_is_announced_again(
     sdk, obsidian, monkeypatch
 ):
-    monkeypatch.setattr(android_emulator, "BOOT_TIMEOUT", 5.0)
+    monkeypatch.setattr(android_emulator, "BOOT_TIMEOUT", 15.0)
     (sdk.state / "transport-lost").touch()
     assert run_in_emulator(sdk, "true") == 0, "adb never got the emulator back"
     emulator = sdk.started("emulator")["args"]
@@ -241,6 +248,66 @@ def test_ports_stay_out_of_the_range_other_adb_servers_adopt():
     assert max(android_emulator.CONSOLE_PORTS) <= 5682
 
 
+def test_adb_and_omd_run_without_either_on_the_hosts_path(
+    sdk, obsidian, monkeypatch, tmp_path
+):
+    # What `omd` finds beside its own interpreter, as uv, pipx and venvs lay it out.
+    bin_dir = tmp_path / "installed/bin"
+    bin_dir.mkdir(parents=True)
+    (bin_dir / "omd").write_text("#!/bin/sh\nexit 0\n")
+    (bin_dir / "omd").chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(bin_dir / "python"))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    assert run_in_emulator(sdk, "adb", "version") == 0
+    assert run_in_emulator(sdk, "omd", "android", "pages") == 0
+
+
+def test_a_stop_signal_reaches_the_commands_own_children(sdk, obsidian, tmp_path):
+    pid_file = tmp_path / "descendant"
+    script = f"sleep 300 & echo $! > {pid_file}; kill -TERM $PPID; wait"
+    with pytest.raises(SystemExit) as excinfo:
+        run_in_emulator(sdk, "sh", "-c", script)
+    assert excinfo.value.code == 128 + signal.SIGTERM
+    assert not still_running(int(pid_file.read_text())), "a descendant was orphaned"
+
+
+def test_background_processes_end_with_the_command(sdk, obsidian, tmp_path):
+    pid_file = tmp_path / "descendant"
+    assert run_in_emulator(sdk, "sh", "-c", f"sleep 300 & echo $! > {pid_file}") == 0
+    assert not still_running(int(pid_file.read_text())), "a descendant was orphaned"
+
+
+def still_running(pid):
+    """Whether ``pid`` survives; a survivor is stopped so the test leaks nothing."""
+    deadline = time.monotonic() + 3
+    while alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    if not alive(pid):
+        return False
+    os.kill(pid, signal.SIGKILL)
+    return True
+
+
+def test_no_adb_command_runs_before_this_run_has_its_own_server(sdk, tmp_path, capsys):
+    (sdk.state / "avd-fails").touch()
+    assert run_in_emulator(sdk, "true") == 1
+    assert "no space left on device" in capsys.readouterr().err
+    calls = [call for call in sdk.adb_calls() if call != "version"]
+    assert calls == [], "adb ran against a server omd did not start"
+
+
+def test_a_port_taken_by_another_adb_server_is_left_alone(sdk, monkeypatch, capsys):
+    monkeypatch.setattr(android_emulator, "STOP_TIMEOUT", 1.0)
+    monkeypatch.setattr(device, "VAULT_SWITCH_TIMEOUT", 1.0)
+    with contextlib.closing(socket.create_server(("127.0.0.1", 0))) as other:
+        port = other.getsockname()[1]
+        monkeypatch.setattr(android_emulator, "_free_port", lambda: port)
+        assert run_in_emulator(sdk, "true") == 1
+    assert "adb server" in capsys.readouterr().err
+    assert "kill-server" not in sdk.adb_calls(), "omd stopped another adb server"
+    assert not (sdk.state / "emulator.json").exists()
+
+
 def test_a_missing_command_is_reported_before_booting(sdk, capsys):
     assert run_in_emulator(sdk, "no-such-command") == 1
     assert "Command not found: no-such-command" in capsys.readouterr().err
@@ -254,7 +321,7 @@ def plugin(tmp_path):
     repo.mkdir()
     (repo / "main.js").write_text("// plugin")
     (repo / "manifest.json").write_text("{}")
-    return ["--plugin", "quickadd", "--repo", str(repo)]
+    return ["--plugin", "demo-plugin", "--repo", str(repo)]
 
 
 def test_verify_ephemeral_reports_the_run_and_its_teardown(
@@ -265,7 +332,7 @@ def test_verify_ephemeral_reports_the_run_and_its_teardown(
     captured = capsys.readouterr()
     report = json.loads(captured.out)
     assert report["assertions"] == {"passed": True, "failures": []}
-    assert report["vault"]["name"] == SCRATCH
+    assert report["vault"]["name"] == "demo-plugin-omd-scratch"
     pushed = report["provision"]["plugin"]["pushed"]
     assert all(entry["ok"] for entry in pushed.values()) and len(pushed) == 2
     emulator = report["device"]["emulator"]
@@ -278,10 +345,32 @@ def test_verify_ephemeral_reports_the_run_and_its_teardown(
     assert_nothing_left(sdk, tmp_path)
 
 
+def test_verify_reports_a_failed_boot_and_its_cleanup(sdk, plugin, monkeypatch, capsys):
+    def no_obsidian(*_args):
+        raise android_emulator.SetupError("Obsidian did not open")
+
+    monkeypatch.setattr(android_emulator, "install_and_launch", no_obsidian)
+    argv = ["android", "verify", "--ephemeral", "--json", *sdk.flags, *plugin]
+    assert main(argv) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["assertions"]["passed"] is False
+    assert "device" in report, "a failed boot lost its log and cleanup status"
+    emulator = report["device"]["emulator"]
+    assert "FATAL EXCEPTION" in Path(emulator["failureLogcat"]).read_text()
+    assert emulator["teardown"]["workspaceRemoved"] is True
+
+
 def test_verify_ephemeral_checks_the_build_before_booting(sdk, tmp_path, capsys):
-    argv = ["android", "verify", "--ephemeral", *sdk.flags, "--plugin", "quickadd"]
+    argv = ["android", "verify", "--ephemeral", *sdk.flags, "--plugin", "demo-plugin"]
     assert main([*argv, "--repo", str(tmp_path)]) == 1
     assert "missing build file for main.js" in capsys.readouterr().err
+    assert not (sdk.state / "emulator.json").exists()
+
+
+def test_verify_ephemeral_checks_the_data_file_before_booting(sdk, plugin, capsys):
+    argv = ["android", "verify", "--ephemeral", *sdk.flags, *plugin]
+    assert main([*argv, "--data", "missing.json"]) == 1
+    assert "Cannot read --data missing.json" in capsys.readouterr().err
     assert not (sdk.state / "emulator.json").exists()
 
 

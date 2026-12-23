@@ -97,8 +97,17 @@ Screenshot = Callable[[str], dict[str, Any]]
 
 
 async def run_verify(
-    device: Device, args: argparse.Namespace, *, screenshot: Screenshot | None = None
+    device: Device,
+    args: argparse.Namespace,
+    *,
+    screenshot: Screenshot | None = None,
+    evidence: dict[str, Any] | None = None,
 ) -> int:
+    """Run the loop and print its report.
+
+    ``evidence`` is what the report says about the device until it connects, so
+    a run that never gets that far still explains itself.
+    """
     probes = resolve_probes(args)
     files = resolve_plugin_files(args)
     data_seed = await prov.read_data_seed(args.data)
@@ -121,6 +130,8 @@ async def run_verify(
             "path": device.vault_dir(vault_name),
         },
     }
+    if evidence is not None:
+        summary["device"] = evidence
     failures: list[str] = []
 
     def capture(label: str) -> None:
@@ -131,8 +142,8 @@ async def run_verify(
     original: dict[str, Any] | None = None
 
     with verification_report(summary, failures):
-        async with device.connect() as evidence:
-            summary["device"] = evidence
+        async with device.connect() as connected:
+            summary["device"] = connected
             try:
                 # 1. diagnose + derive the scratch vault's openable path up front,
                 # so an iCloud/external original vault fails BEFORE any mutation.

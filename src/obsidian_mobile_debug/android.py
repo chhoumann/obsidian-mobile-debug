@@ -46,7 +46,13 @@ from pathlib import Path
 from typing import Any
 
 from . import provision as prov
-from .commands import cmd_eval, cmd_provision, cmd_reload, print_json
+from .commands import (
+    cmd_eval,
+    cmd_provision,
+    cmd_reload,
+    print_json,
+    require_verified,
+)
 from .device import (
     EVAL_TIMEOUT,
     NO_VAULT_MESSAGE,
@@ -61,6 +67,7 @@ from .device import (
     utc_now_iso,
 )
 from .errors import DeviceError, OmdError
+from .paths import user_path
 from .provision import validate_segment
 
 ALL_FILES_ACCESS_OP = "MANAGE_EXTERNAL_STORAGE"
@@ -78,6 +85,8 @@ DEVICE_HINT = (
 SYSTEM_UI_STALLED = "Application Not Responding: com.android.systemui"
 # As long as a vault switch may take: until it settles, frames can be blank.
 SCREEN_TIMEOUT = VAULT_SWITCH_TIMEOUT
+# Names the serial of the throwaway emulator a command runs on.
+THROWAWAY_ENV = "OMD_THROWAWAY_DEVICE"
 
 
 # ---------- pure helpers (no device, safe to import/unit-test) ----------
@@ -227,8 +236,9 @@ def open_device(args: argparse.Namespace) -> AndroidDevice:
     return AndroidDevice(
         serial,
         args.bundle,
-        port=args.port,
+        port=getattr(args, "port", None),
         vault_root=getattr(args, "vault_root", prov.ANDROID_DEFAULT_ROOT),
+        disposable=os.environ.get(THROWAWAY_ENV) == serial,
     )
 
 
@@ -507,6 +517,16 @@ class AndroidPage:
         return await capture_console_events(self.port, seconds)
 
 
+@contextlib.contextmanager
+def _writing(path: Path) -> Generator[None]:
+    try:
+        yield
+    except OSError as exc:
+        raise OmdError(
+            f"Cannot write {path}: {exc.strerror}. Choose another path."
+        ) from exc
+
+
 # ---------- the device ----------
 class AndroidDevice:
     """One adb serial: CDP for the page, adb shell/push for vault files."""
@@ -520,8 +540,11 @@ class AndroidDevice:
         *,
         port: int | None = None,
         vault_root: str = prov.ANDROID_DEFAULT_ROOT,
+        disposable: bool = False,
     ):
         self.serial = serial
+        # omd created this device and will erase it, so it may tap the screen.
+        self.disposable = disposable
         self.bundle = bundle
         self.requested_port = port
         self.vault_root = vault_root
@@ -681,21 +704,22 @@ class AndroidDevice:
     def push_plugin_files(
         self, plugin_dir: str, files: dict[str, str]
     ) -> dict[str, dict[str, Any]]:
-        """Push plugin artifacts, then compare each one's hash on the device."""
+        """Push plugin artifacts, then compare size and hash on the device."""
         self.adb_out(["shell", "mkdir", "-p", shlex.quote(plugin_dir)])
         pushed = {}
         for name, path in files.items():
             remote = f"{plugin_dir}/{name}"
             local = Path(path).read_bytes()
             self.run_adb(["push", str(path), remote])
+            size = int(self.adb_out(["shell", "stat", "-c", "%s", shlex.quote(remote)]))
             digest = self.adb_out(["shell", "sha256sum", shlex.quote(remote)])
-            want = hashlib.sha256(local).hexdigest()
-            sha256 = digest.split()[0] if digest else None
+            sha256, want = digest.split()[0], hashlib.sha256(local).hexdigest()
             pushed[name] = {
-                "bytes": len(local),
+                "bytes": size,
+                "wantBytes": len(local),
                 "sha256": sha256,
                 "wantSha256": want,
-                "ok": sha256 == want,
+                "ok": size == len(local) and sha256 == want,
             }
         return pushed
 
@@ -708,8 +732,9 @@ class AndroidDevice:
     def _dismiss_system_ui_stall(self) -> None:
         """Tap Wait on Android's own "System UI isn't responding" dialog.
 
-        A busy machine can stall System UI for a moment after a cold boot.
-        Obsidian's own dialog is left alone: that one is a finding.
+        A busy machine can stall System UI for a moment after a cold boot. Only
+        for a disposable device: omd never taps on a person's own. Obsidian's
+        own dialog is left alone, since that one is a finding.
         """
         layout = self.adb_out(
             ["exec-out", "uiautomator", "dump", "/dev/tty"], check=False
@@ -728,8 +753,10 @@ class AndroidDevice:
         """None when Obsidian has the focus, else the window that does."""
         focus = self._focused_window()
         if SYSTEM_UI_STALLED in focus:
-            self._dismiss_system_ui_stall()
-            return focus
+            if self.disposable:
+                self._dismiss_system_ui_stall()
+                return focus
+            return 'a "System UI isn\'t responding" dialog (tap Wait on the device)'
         # dumpsys can list several displays, and an unused one has no focus.
         windows = [line for line in focus.splitlines() if not line.endswith("=null")]
         if windows and all(f" {self.bundle}/" in line for line in windows):
@@ -740,14 +767,24 @@ class AndroidDevice:
         self._until_shown(lambda: None)
 
     def screenshot(self, path: Path) -> dict[str, Any]:
-        """Save what Obsidian shows as a PNG, skipping blank transition frames."""
+        """Save the screen as a PNG while Obsidian is the app in front.
+
+        Android captures the whole display, so its bars, the keyboard and
+        anything else drawn over Obsidian are in the picture too.
+        """
+        with _writing(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
         width, height, pixels = self._until_shown(self._rendered_frame)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(encode_png(width, height, pixels))
+        with _writing(path):
+            path.write_bytes(encode_png(width, height, pixels))
         return {"path": str(path), "width": width, "height": height}
 
     def _rendered_frame(self) -> tuple[int, int, bytes] | str:
+        """A frame worth keeping, or what is wrong with the one captured."""
         frame = parse_screencap(self.adb_bytes(["screencap"]))
+        # Another app may have come to the front meanwhile: its pixels go no further.
+        if in_front := self._on_screen():
+            return in_front
         return "a blank frame" if is_blank_frame(*frame) else frame
 
     def _until_shown(self, capture: Callable[[], Any]) -> Any:
@@ -789,6 +826,7 @@ class AndroidDevice:
             plugin_dir = f"{vault_path}/.obsidian/plugins/{plugin}"
             plugin_report = {
                 "pluginDir": plugin_dir,
+                "files": sorted(files),
                 "pushed": self.push_plugin_files(plugin_dir, files),
             }
         return {
@@ -864,11 +902,7 @@ async def cmd_deploy(device: AndroidDevice, args: argparse.Namespace) -> int:
             )
         target = f"{vault_path}/.obsidian/plugins/{args.plugin}"
         pushed = device.push_plugin_files(target, files)
-        if not all(entry["ok"] for entry in pushed.values()):
-            raise OmdError(
-                f"A pushed file differs on the device: {json.dumps(pushed)}\n"
-                "Check free storage with `adb shell df /sdcard`, then deploy again."
-            )
+        require_verified(pushed)
         return {
             "deployTarget": target,
             "pushed": pushed,
@@ -929,21 +963,28 @@ async def cmd_logs(device: AndroidDevice, args: argparse.Namespace) -> int:
 
 
 async def cmd_screenshot(device: AndroidDevice, args: argparse.Namespace) -> int:
-    print_json(device.screenshot(args.file))
+    print_json(device.screenshot(user_path(args.file)))
     return 0
 
 
-async def cmd_verify(device: AndroidDevice, args: argparse.Namespace) -> int:
+async def cmd_verify(
+    device: AndroidDevice,
+    args: argparse.Namespace,
+    evidence: dict[str, Any] | None = None,
+) -> int:
     from .verify import run_verify
 
     if not args.screenshot_dir:
-        return await run_verify(device, args)
-    directory = args.screenshot_dir
+        return await run_verify(device, args, evidence=evidence)
+    directory = user_path(args.screenshot_dir)
+    with _writing(directory):
+        directory.mkdir(parents=True, exist_ok=True)
     # Numbered so the files sort in the order they were taken.
     count = itertools.count(1)
     return await run_verify(
         device,
         args,
+        evidence=evidence,
         screenshot=lambda label: device.screenshot(
             directory / f"{next(count):02}-{label}.png"
         ),
@@ -1007,6 +1048,8 @@ def dispatch(args: argparse.Namespace) -> int:
         if args.ephemeral:
             from .android_emulator import ThrowawayAndroid
 
-            return asyncio.run(cmd_verify(ThrowawayAndroid(args), args))
+            device = ThrowawayAndroid(args)
+            evidence = {"emulator": device.report}
+            return asyncio.run(cmd_verify(device, args, evidence))
     device = open_device(args)
     return asyncio.run(_COMMANDS[args.cmd](device, args))
