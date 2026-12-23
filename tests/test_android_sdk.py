@@ -77,6 +77,12 @@ def test_doctor_passes_with_a_note_when_only_apksigner_is_missing(sdk, capsys):
     assert {c["status"] for n, c in checks.items() if n != "apksigner"} == {"ok"}
 
 
+def test_doctor_suggests_a_command_that_uses_the_same_sdk(sdk, capsys):
+    assert main(["android", "doctor", *sdk.flags]) == 0
+    ready = capsys.readouterr().out.splitlines()[-1]
+    assert f"verify --ephemeral --sdk {sdk.root} --apk {sdk.apk} --plugin" in ready
+
+
 def test_doctor_names_the_install_command_for_each_missing_package(sdk, capsys):
     sdk.adb.unlink()
     sdk.emulator.unlink()

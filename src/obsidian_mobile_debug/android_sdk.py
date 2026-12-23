@@ -303,11 +303,16 @@ def doctor(args: Any) -> int:
     if args.json:
         print_json({"ok": ok, "checks": [asdict(check) for check in checks]})
     else:
+        chosen = "".join(
+            f" --{name} {shlex.quote(value)}"
+            for name, value in (("sdk", args.sdk), ("apk", args.apk))
+            if value
+        )
         print(_render(checks))
         print(
-            "\nReady: omd android verify --ephemeral --plugin <id> --repo ."
+            f"\nReady: omd android verify --ephemeral{chosen} --plugin <id> --repo ."
             if ok
-            else "\nNot ready. Run each fix above, then `omd android doctor` again."
+            else f"\nNot ready. Run each fix, then: omd android doctor{chosen}"
         )
     return 0 if ok else 2
 
