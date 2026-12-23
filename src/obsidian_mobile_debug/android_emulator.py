@@ -455,16 +455,31 @@ async def _wait_until_settled(device: AndroidDevice) -> None:
         await current_vault(device)
 
 
+class _CommandFailed(Exception):
+    def __init__(self, code: int):
+        super().__init__(f"the command exited with code {code}")
+        self.code = code
+
+
 def cmd_emulator(args: argparse.Namespace) -> int:
     """Run one command (default: a shell) against a throwaway emulator."""
     command = _resolve_command(args.run)
     progress = Progress(quiet=False)
-    with throwaway_emulator(
-        sdk=args.sdk, apk=args.apk, bundle=DEFAULT_BUNDLE, report={}, progress=progress
-    ) as serial:
-        asyncio.run(_wait_until_settled(AndroidDevice(serial, DEFAULT_BUNDLE)))
-        progress(
-            f"adb and omd now target {serial}. Running: {' '.join(command)}"
-            + ("" if args.run else "   (exit the shell to erase the emulator)")
-        )
-        return _run_child(command)
+    try:
+        with throwaway_emulator(
+            sdk=args.sdk,
+            apk=args.apk,
+            bundle=DEFAULT_BUNDLE,
+            report={},
+            progress=progress,
+        ) as serial:
+            asyncio.run(_wait_until_settled(AndroidDevice(serial, DEFAULT_BUNDLE)))
+            progress(
+                f"adb and omd now target {serial}. Running: {' '.join(command)}"
+                + ("" if args.run else "   (exit the shell to erase the emulator)")
+            )
+            if code := _run_child(command):
+                raise _CommandFailed(code)
+    except _CommandFailed as failed:
+        return failed.code
+    return 0

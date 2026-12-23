@@ -5,6 +5,7 @@ import fcntl
 import itertools
 import json
 import os
+import re
 import signal
 import socket
 import sys
@@ -64,7 +65,7 @@ def python(code):
     return [sys.executable, "-c", code]
 
 
-def test_command_sees_only_the_throwaway_emulator(sdk, obsidian, tmp_path):
+def test_command_sees_only_the_throwaway_emulator(sdk, obsidian, tmp_path, capsys):
     before = dict(os.environ)
     seen = tmp_path / "seen.json"
     code = f"import json, os; json.dump(dict(os.environ), open({str(seen)!r}, 'w')); raise SystemExit(7)"
@@ -90,6 +91,9 @@ def test_command_sees_only_the_throwaway_emulator(sdk, obsidian, tmp_path):
     for name in ("HOME", "ANDROID_AVD_HOME", "ANDROID_EMULATOR_HOME"):
         assert emulator["env"][name].startswith(workspace), f"{name} is not private"
     assert_nothing_left(sdk, tmp_path)
+    kept = re.search(r"Kept Android's log: (.+)", capsys.readouterr().err)
+    assert kept, "a failed command lost Android's log"
+    assert "FATAL EXCEPTION" in Path(kept[1]).read_text()
 
 
 @pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
