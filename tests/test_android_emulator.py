@@ -303,6 +303,14 @@ class Terminal:
         os.close(secondary)
         self.output = ""
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.process.terminate()  # nothing to stop once the test has passed
+        self.process.wait()
+        os.close(self.primary)
+
     def expect(self, text):
         deadline = time.monotonic() + 30
         while text not in self.output:
@@ -320,18 +328,24 @@ def test_the_shell_works_like_a_terminal_and_ends_with_its_jobs(
     sdk, obsidian, tmp_path
 ):
     pid_file = tmp_path / "job"
-    terminal = Terminal(sdk)
-    terminal.expect("exit the shell to erase the emulator")
-    terminal.type(f"sleep 300 & echo $! > {pid_file}\n")
-    # The shell echoes what is typed, so expect something only it can work out.
-    terminal.type("case $- in *m*) echo job-control-$((40 + 1));; esac\n")
-    terminal.expect("job-control-41")
-    terminal.type("\x03")  # Ctrl-C at the prompt
-    terminal.type("echo still-$((40 + 2))\n")
-    terminal.expect("still-42")
-    assert terminal.process.poll() is None, "Ctrl-C at the prompt erased the emulator"
-    terminal.process.send_signal(signal.SIGTERM)
-    assert terminal.process.wait(30) == 128 + signal.SIGTERM
+    with Terminal(sdk) as terminal:
+        terminal.expect("exit the shell to erase the emulator")
+        # The shell echoes what is typed, so expect only what it has to work out.
+        terminal.type("PS1=prompt-$((40 + 2))-\n")
+        terminal.expect("prompt-42-")
+        terminal.type(f"sleep 300 & echo $! > {pid_file}\n")
+        terminal.type("case $- in *m*) echo job-control-$((40 + 1));; esac\n")
+        terminal.expect("job-control-41")
+        terminal.expect("prompt-42-")
+        terminal.type("\x03")  # Ctrl-C at the prompt
+        terminal.expect("^C")
+        # bash may hold the interrupt until the next key.
+        terminal.type("\n")
+        terminal.expect("prompt-42-")
+        terminal.type("echo still-$((40 + 3))\n")
+        terminal.expect("still-43")
+        terminal.process.send_signal(signal.SIGTERM)
+        assert terminal.process.wait(30) == 128 + signal.SIGTERM
     assert not still_running(int(pid_file.read_text())), "a shell job was orphaned"
     assert_nothing_left(sdk, tmp_path)
 
