@@ -47,8 +47,8 @@ class Screen(FakeAndroid):
             return subprocess.CompletedProcess(args, 0, DIALOG, "")
         return super().run_adb(args, check=check)
 
-    def adb_bytes(self, args):
-        assert args == ["screencap"]
+    def adb_bytes(self, command):
+        assert command == ["screencap"]
         return self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
 
     @property
@@ -116,6 +116,18 @@ def test_a_stalled_system_ui_is_told_to_wait(tmp_path):
     screen = Screen(focus=[STALLED, STALLED, OBSIDIAN])
     screen.screenshot(tmp_path / "shot.png")
     assert screen.taps == [["500", "1150"]], "omd did not tap the Wait button"
+
+
+def test_a_dialog_opening_during_the_check_is_not_captured(tmp_path):
+    # dumpsys reports the focus twice; the dialog can open in between.
+    screen = Screen(focus=[f"{OBSIDIAN}\n  {STALLED}", STALLED, OBSIDIAN])
+    screen.screenshot(tmp_path / "shot.png")
+    assert screen.taps == [["500", "1150"]], "omd captured the System UI dialog"
+
+
+def test_an_unfocused_second_display_does_not_matter(tmp_path):
+    screen = Screen(focus=[f"{OBSIDIAN}\n  mCurrentFocus=null"])
+    assert screen.screenshot(tmp_path / "shot.png")["width"] == WIDTH
 
 
 def test_a_dialog_that_closed_by_itself_is_not_tapped(tmp_path):

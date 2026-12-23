@@ -43,6 +43,7 @@ from .android_setup import (
     run,
     verify_android_sandbox,
 )
+from .cli import DEFAULT_BUNDLE
 from .device import current_vault
 from .errors import OmdError
 
@@ -446,11 +447,11 @@ async def _wait_until_settled(device: AndroidDevice) -> None:
 def cmd_emulator(args: argparse.Namespace) -> int:
     """Run one command (default: a shell) against a throwaway emulator."""
     command = _resolve_command(args.run)
-    progress = Progress(args.json)
+    progress = Progress(quiet=False)
     with throwaway_emulator(
-        sdk=args.sdk, apk=args.apk, bundle=args.bundle, report={}, progress=progress
+        sdk=args.sdk, apk=args.apk, bundle=DEFAULT_BUNDLE, report={}, progress=progress
     ) as serial:
-        asyncio.run(_wait_until_settled(AndroidDevice(serial, args.bundle)))
+        asyncio.run(_wait_until_settled(AndroidDevice(serial, DEFAULT_BUNDLE)))
         progress(
             f"adb and omd now target {serial}. Running: {' '.join(command)}"
             + ("" if args.run else "   (exit the shell to erase the emulator)")

@@ -41,7 +41,7 @@ import sys
 import time
 import urllib.parse
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import Any
 
@@ -181,18 +181,12 @@ def encode_png(width: int, height: int, rgba: bytes) -> bytes:
 
 
 # ---------- adb ----------
-def run_adb(
-    args: list[str], *, check: bool = True, timeout: float = ADB_TIMEOUT
-) -> subprocess.CompletedProcess[str]:
+@contextlib.contextmanager
+def _adb_errors(args: list[str], timeout: float) -> Generator[None]:
+    """Name the fix when adb is missing, hangs or refuses a command."""
     command = " ".join(args)
     try:
-        return subprocess.run(
-            [adb_bin(), *args],
-            check=check,
-            text=True,
-            capture_output=True,
-            timeout=timeout,
-        )
+        yield
     except FileNotFoundError as exc:
         raise DeviceError(
             f"adb not found ({adb_bin()!r}). `omd android doctor` shows how to install it; "
@@ -204,7 +198,21 @@ def run_adb(
             "may be wedged (try `adb reconnect`)."
         ) from exc
     except subprocess.CalledProcessError as exc:
-        raise DeviceError(f"adb {command} failed: {exc.stderr.strip() or exc}") from exc
+        stderr = exc.stderr if isinstance(exc.stderr, str) else exc.stderr.decode()
+        raise DeviceError(f"adb {command} failed: {stderr.strip() or exc}") from exc
+
+
+def run_adb(
+    args: list[str], *, check: bool = True, timeout: float = ADB_TIMEOUT
+) -> subprocess.CompletedProcess[str]:
+    with _adb_errors(args, timeout):
+        return subprocess.run(
+            [adb_bin(), *args],
+            check=check,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+        )
 
 
 def open_device(args: argparse.Namespace) -> AndroidDevice:
@@ -518,18 +526,13 @@ class AndroidDevice:
     ) -> subprocess.CompletedProcess[str]:
         return run_adb(["-s", self.serial, *args], check=check)
 
-    def adb_bytes(self, args: list[str]) -> bytes:
+    def adb_bytes(self, command: list[str]) -> bytes:
         """Raw stdout of ``adb exec-out``, which never rewrites line endings."""
-        command = [adb_bin(), "-s", self.serial, "exec-out", *args]
-        result = subprocess.run(
-            command, check=False, capture_output=True, timeout=ADB_TIMEOUT
-        )
-        if result.returncode:
-            raise DeviceError(
-                f"adb exec-out {' '.join(args)} failed: "
-                f"{result.stderr.decode(errors='replace').strip()}"
-            )
-        return result.stdout
+        args = ["-s", self.serial, "exec-out", *command]
+        with _adb_errors(args, ADB_TIMEOUT):
+            return subprocess.run(
+                [adb_bin(), *args], check=True, capture_output=True, timeout=ADB_TIMEOUT
+            ).stdout
 
     def adb_out(self, args: list[str], *, check: bool = True) -> str:
         return self.run_adb(args, check=check).stdout.strip()
@@ -717,10 +720,13 @@ class AndroidDevice:
     def _on_screen(self) -> str | None:
         """None when Obsidian has the focus, else the window that does."""
         focus = self._focused_window()
-        if f" {self.bundle}/" in focus:
-            return None
         if SYSTEM_UI_STALLED in focus:
             self._dismiss_system_ui_stall()
+            return focus
+        # dumpsys can list several displays, and an unused one has no focus.
+        windows = [line for line in focus.splitlines() if not line.endswith("=null")]
+        if windows and all(f" {self.bundle}/" in line for line in windows):
+            return None
         return focus or "no window"
 
     def wait_until_on_screen(self) -> None:

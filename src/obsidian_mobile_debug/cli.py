@@ -29,17 +29,22 @@ def _path(value: str) -> Path:
     return Path(value).expanduser()
 
 
-def _common_parent() -> argparse.ArgumentParser:
+def _json_parent() -> argparse.ArgumentParser:
     parent = argparse.ArgumentParser(add_help=False)
-    parent.add_argument(
-        "--bundle",
-        default=DEFAULT_BUNDLE,
-        help=f"app bundle id / android package (default: {DEFAULT_BUNDLE})",
-    )
     parent.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON where the command supports both forms",
+    )
+    return parent
+
+
+def _common_parent() -> argparse.ArgumentParser:
+    parent = argparse.ArgumentParser(add_help=False, parents=[_json_parent()])
+    parent.add_argument(
+        "--bundle",
+        default=DEFAULT_BUNDLE,
+        help=f"app bundle id / android package (default: {DEFAULT_BUNDLE})",
     )
     return parent
 
@@ -504,8 +509,8 @@ def build_parser() -> argparse.ArgumentParser:
         "verify",
         parents=[common, android_common],
         help="run the full plugin verification loop in a scratch vault",
-        description="Test a plugin build in a scratch vault, on the connected device "
-        "or (--ephemeral) on a throwaway emulator.",
+        description="""Test a plugin build in a scratch vault, on the connected device or,
+with --ephemeral, on a throwaway emulator.""",
         epilog="""examples:
   omd android verify --plugin my-plugin --repo .
   omd android verify --ephemeral --plugin my-plugin --repo .
@@ -543,7 +548,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = android_sub.add_parser(
         "doctor",
-        parents=[common],
+        parents=[_json_parent()],
         help="check this machine can run a throwaway emulator",
         description="Check everything `verify --ephemeral` and `emulator` need, and "
         "print the command that fixes each problem. Exits 2 when something is missing.",
@@ -552,11 +557,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = android_sub.add_parser(
         "emulator",
-        parents=[common],
         help="run a command or a shell on a throwaway emulator",
-        description="Boot a new Android 14 emulator with the official Obsidian app, run "
-        "one command with adb and omd pointed at it, then erase it. Without a command, "
-        "opens your shell. Exits with the command's exit code.",
+        description="""Boot a new Android 14 emulator with the official Obsidian app, run one
+command with adb and omd pointed at it, then erase it. Without a command,
+opens your shell. Exits with the command's exit code.""",
         epilog="""examples:
   omd android emulator
   omd android emulator -- omd android diagnose
