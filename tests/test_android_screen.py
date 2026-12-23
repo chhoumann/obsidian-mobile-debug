@@ -1,8 +1,7 @@
 """Screenshots: what counts as Obsidian being shown, and blank-frame retries."""
 
+import gzip
 import json
-import re
-import shlex
 import struct
 import subprocess
 import zlib
@@ -53,26 +52,32 @@ RENDERED = frame((12,))
 
 
 class Screen(FakeAndroid):
-    """Successive answers for the focused window and the captured frame."""
+    """Successive answers for what is on screen and for the captured frame.
 
-    def __init__(self, focus=(OBSIDIAN,), frames=(RENDERED,), disposable=True):
+    One capture takes two of the former: before it and after it.
+    """
+
+    def __init__(self, shown=(OBSIDIAN,), frames=(RENDERED,), disposable=True):
         super().__init__(FakePhone(None, set(), plugins=("demo-plugin",)))
         self.disposable = disposable
-        self.focus, self.frames = list(focus), list(frames)
+        self.shown, self.frames = list(shown), list(frames)
+
+    @staticmethod
+    def _next(answers):
+        return answers.pop(0) if len(answers) > 1 else answers[0]
 
     def run_adb(self, args, *, check=True):
-        if args[0] == "shell" and args[1].startswith("dumpsys window"):
-            self.shown = self.focus.pop(0) if len(self.focus) > 1 else self.focus[0]
-            pattern = shlex.split(args[1].split("| grep", 1)[1])[-1]
-            lines = [x for x in self.shown.splitlines() if re.search(pattern, x)]
-            return subprocess.CompletedProcess(args, 0, "\n".join(lines), "")
+        if args == ["shell", android.SHOWN_COMMAND]:
+            return subprocess.CompletedProcess(args, 0, self._next(self.shown), "")
         if args[:2] == ["exec-out", "uiautomator"]:
             return subprocess.CompletedProcess(args, 0, DIALOG, "")
         return super().run_adb(args, check=check)
 
     def adb_bytes(self, command):
-        assert command == ["screencap"]
-        return self.frames.pop(0) if len(self.frames) > 1 else self.frames[0]
+        assert command == [android.CAPTURE_COMMAND]
+        before, image = self._next(self.shown), gzip.compress(self._next(self.frames))
+        after = self._next(self.shown)
+        return before.encode() + android.FRAME_MARK + image + after.encode()
 
     @property
     def taps(self):
@@ -130,43 +135,35 @@ def test_a_page_that_stays_blank_is_an_error(monkeypatch, tmp_path):
 def test_another_app_on_screen_is_never_captured(monkeypatch, tmp_path):
     monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
     with pytest.raises(DeviceError, match=r"com\.bank.*\n.*open Obsidian"):
-        Screen(focus=[OTHER_APP]).screenshot(tmp_path / "shot.png")
+        Screen(shown=[OTHER_APP]).screenshot(tmp_path / "shot.png")
     assert not (tmp_path / "shot.png").exists()
-
-
-def test_a_frame_is_discarded_when_another_app_took_over_during_the_capture(tmp_path):
-    bank, obsidian = frame((8,)), frame((12,))
-    screen = Screen(
-        focus=[OBSIDIAN, OTHER_APP, OTHER_APP, OBSIDIAN], frames=[bank, obsidian]
-    )
-    screen.screenshot(tmp_path / "shot.png")
-    assert decode(tmp_path / "shot.png") == obsidian[16:], "omd saved another app"
 
 
 # Android moves the focus when a switch starts, while the other app slides away.
 SLIDING = OBSIDIAN + window("com.bank")
 
 
-def test_no_frame_is_taken_while_another_app_slides_away(tmp_path):
-    class Sliding(Screen):
-        def adb_bytes(self, command):
-            return frame((8, 12)) if self.shown == SLIDING else RENDERED
-
-    Sliding(focus=[SLIDING, SLIDING, OBSIDIAN]).screenshot(tmp_path / "shot.png")
-    assert decode(tmp_path / "shot.png") == RENDERED[16:], "omd saved another app"
-
-
-def test_a_frame_is_discarded_when_a_switch_began_during_the_capture(tmp_path):
-    screen = Screen(
-        focus=[OBSIDIAN, SLIDING, OBSIDIAN], frames=[frame((8, 12)), RENDERED]
-    )
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (OTHER_APP, OBSIDIAN),
+        (OBSIDIAN, OTHER_APP),
+        (SLIDING, OBSIDIAN),
+        (OBSIDIAN, SLIDING),
+        # A slow capture can outlast a whole switch away and back.
+        ("mLayoutSeq=101\n" + OBSIDIAN, "mLayoutSeq=109\n" + OBSIDIAN),
+    ],
+    ids=["leaving", "arriving", "sliding-away", "sliding-in", "came-and-went"],
+)
+def test_a_frame_that_may_show_another_app_is_discarded(tmp_path, before, after):
+    screen = Screen(shown=[before, after, OBSIDIAN], frames=[frame((8, 12)), RENDERED])
     screen.screenshot(tmp_path / "shot.png")
     assert decode(tmp_path / "shot.png") == RENDERED[16:], "omd saved another app"
 
 
 def test_split_screen_is_an_error_that_names_the_other_app(monkeypatch, tmp_path):
     monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
-    screen = Screen(focus=[OBSIDIAN + window("com.bank")])
+    screen = Screen(shown=[OBSIDIAN + window("com.bank")])
     with pytest.raises(DeviceError, match=r"com\.bank"):
         screen.screenshot(tmp_path / "shot.png")
     assert not (tmp_path / "shot.png").exists()
@@ -174,7 +171,7 @@ def test_split_screen_is_an_error_that_names_the_other_app(monkeypatch, tmp_path
 
 def test_a_personal_device_is_never_tapped(monkeypatch, tmp_path):
     monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
-    screen = Screen(focus=[STALLED], disposable=False)
+    screen = Screen(shown=[STALLED], disposable=False)
     with pytest.raises(DeviceError) as excinfo:
         screen.screenshot(tmp_path / "shot.png")
     assert screen.taps == [], "omd tapped on a device it does not own"
@@ -215,27 +212,30 @@ def test_verify_checks_the_screenshot_directory_first(tmp_path, capsys):
 
 
 def test_a_stalled_system_ui_is_told_to_wait(tmp_path):
-    screen = Screen(focus=[STALLED, STALLED, OBSIDIAN])
+    screen = Screen(shown=[STALLED, STALLED, STALLED, OBSIDIAN])
     screen.screenshot(tmp_path / "shot.png")
     assert screen.taps == [["500", "1150"]], "omd did not tap the Wait button"
 
 
-def test_a_dialog_opening_during_the_check_is_not_captured(tmp_path):
-    # dumpsys reports the focus twice; the dialog can open in between.
-    screen = Screen(focus=[OBSIDIAN + STALLED, STALLED, OBSIDIAN])
+def test_a_dialog_opening_during_the_capture_is_not_saved(tmp_path):
+    dialog = frame((8,))
+    screen = Screen(
+        shown=[OBSIDIAN, STALLED, STALLED, OBSIDIAN], frames=[dialog, RENDERED]
+    )
     screen.screenshot(tmp_path / "shot.png")
-    assert screen.taps == [["500", "1150"]], "omd captured the System UI dialog"
+    assert decode(tmp_path / "shot.png") == RENDERED[16:], "omd saved the dialog"
+    assert screen.taps == [["500", "1150"]]
 
 
 def test_an_unfocused_second_display_does_not_matter(tmp_path):
     screen = Screen(
-        focus=[OBSIDIAN + "  mCurrentFocus=null\n" + window("com.bank", display=2)]
+        shown=[OBSIDIAN + "  mCurrentFocus=null\n" + window("com.bank", display=2)]
     )
     assert screen.screenshot(tmp_path / "shot.png")["width"] == WIDTH
 
 
 def test_a_dialog_that_closed_by_itself_is_not_tapped(tmp_path):
-    screen = Screen(focus=[STALLED, OBSIDIAN])
+    screen = Screen(shown=[STALLED, OBSIDIAN, OBSIDIAN])
     screen.screenshot(tmp_path / "shot.png")
     assert screen.taps == [], "omd tapped on Obsidian behind the closed dialog"
 

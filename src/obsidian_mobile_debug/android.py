@@ -42,6 +42,7 @@ import time
 import urllib.parse
 import zlib
 from collections.abc import Callable, Generator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -83,9 +84,18 @@ DEVICE_HINT = (
 
 # How Android titles the "isn't responding" dialog for its own System UI.
 SYSTEM_UI_STALLED = "Application Not Responding: com.android.systemui"
-# Everything on screen: the focus, then display and owner of each app window.
+# Everything on screen: a count of layouts, the focus, then the display and owner
+# of each app window.
 SHOWN_COMMAND = (
-    "dumpsys window visible-apps | grep -E 'mCurrentFocus=|mSession=|package='"
+    "dumpsys window visible-apps | "
+    "grep -E 'mLayoutSeq=|mCurrentFocus=|mSession=|package='"
+)
+# One screenshot with a look at the screen right before and right after it. All of
+# it runs on the device, so that a slow connection does not widen the gap.
+FRAME_MARK = b"--frame--\n"
+CAPTURE_COMMAND = (
+    f"{SHOWN_COMMAND}; echo {FRAME_MARK.decode().strip()}; "
+    f"screencap | gzip -1; {SHOWN_COMMAND}"
 )
 # As long as a vault switch may take: until it settles, frames can be blank.
 SCREEN_TIMEOUT = VAULT_SWITCH_TIMEOUT
@@ -531,6 +541,47 @@ def _writing(path: Path) -> Generator[None]:
         ) from exc
 
 
+@dataclass(frozen=True)
+class Shown:
+    """What Android has on screen; equal to another only if nothing moved between."""
+
+    focus: str
+    packages: frozenset[str]
+    # Goes up each time Android lays out windows.
+    layouts: tuple[str, ...]
+
+
+def parse_shown(output: str) -> Shown:
+    """Read the output of ``SHOWN_COMMAND``."""
+    lines = output.splitlines()
+    focus = [line.strip() for line in lines if "mCurrentFocus=" in line]
+    packages, display = set(), None
+    for line in lines:
+        if on := re.search(r"mDisplayId=(\d+) .*mSession=", line):
+            display = on[1]
+        # screencap captures display 0; others may show anything.
+        elif display == "0" and (owner := re.search(r"\bpackage=(\S+)", line)):
+            packages.add(owner[1])
+    return Shown(
+        # An unused display reports no focus.
+        focus="\n".join(line for line in focus if not line.endswith("=null")),
+        packages=frozenset(packages),
+        layouts=tuple(re.findall(r"mLayoutSeq=(\d+)", output)),
+    )
+
+
+def parse_capture(output: bytes) -> tuple[Shown, tuple[int, int, bytes], Shown]:
+    """Read the output of ``CAPTURE_COMMAND``: before, the frame, after."""
+    before, _, rest = output.partition(FRAME_MARK)
+    unzip = zlib.decompressobj(wbits=31)  # gzip
+    try:
+        frame = parse_screencap(unzip.decompress(rest))
+    except zlib.error:
+        frame = parse_screencap(b"")
+    after = unzip.unused_data
+    return parse_shown(before.decode()), frame, parse_shown(after.decode())
+
+
 # ---------- the device ----------
 class AndroidDevice:
     """One adb serial: CDP for the page, adb shell/push for vault files."""
@@ -728,19 +779,8 @@ class AndroidDevice:
         return pushed
 
     # ---------- the screen ----------
-    def _shown(self) -> tuple[str, set[str]]:
-        """The focused window, and the packages of every app window on screen."""
-        lines = self.adb_out(["shell", SHOWN_COMMAND], check=False).splitlines()
-        focus = [line.strip() for line in lines if "mCurrentFocus=" in line]
-        packages, display = set(), None
-        for line in lines:
-            if on := re.search(r"mDisplayId=(\d+) .*mSession=", line):
-                display = on[1]
-            # screencap captures display 0; others may show anything.
-            elif display == "0" and (owner := re.search(r"\bpackage=(\S+)", line)):
-                packages.add(owner[1])
-        # An unused display reports no focus.
-        return "\n".join(x for x in focus if not x.endswith("=null")), packages
+    def _shown(self) -> Shown:
+        return parse_shown(self.adb_out(["shell", SHOWN_COMMAND], check=False))
 
     def _dismiss_system_ui_stall(self) -> None:
         """Tap Wait on Android's own "System UI isn't responding" dialog.
@@ -757,32 +797,32 @@ class AndroidDevice:
             layout,
         )
         # The dialog can close by itself; never tap whatever is behind it.
-        if button and SYSTEM_UI_STALLED in self._shown()[0]:
+        if button and SYSTEM_UI_STALLED in self._shown().focus:
             left, top, right, bottom = map(int, button.groups())
             x, y = (left + right) // 2, (top + bottom) // 2
             self.run_adb(["shell", "input", "tap", str(x), str(y)])
 
-    def _on_screen(self) -> str | None:
+    def _in_the_way(self, shown: Shown) -> str | None:
         """None when Obsidian is the only app on screen, else what is in the way.
 
         The focus alone is not enough: it moves to Obsidian when a switch starts,
         while the app before it is still sliding away.
         """
-        focus, packages = self._shown()
-        if SYSTEM_UI_STALLED in focus:
+        if SYSTEM_UI_STALLED in shown.focus:
             if self.disposable:
                 self._dismiss_system_ui_stall()
-                return focus
+                return shown.focus
             return 'a "System UI isn\'t responding" dialog (tap Wait on the device)'
-        if not focus or any(f" {self.bundle}/" not in x for x in focus.splitlines()):
-            return focus or "no focused window"
-        if packages != {self.bundle}:
-            others = ", ".join(sorted(packages - {self.bundle})) or "no app"
+        windows = shown.focus.splitlines()
+        if not windows or any(f" {self.bundle}/" not in line for line in windows):
+            return shown.focus or "no focused window"
+        if shown.packages != {self.bundle}:
+            others = ", ".join(sorted(shown.packages - {self.bundle})) or "no app"
             return f"{others} next to Obsidian"
         return None
 
     def wait_until_on_screen(self) -> None:
-        self._until_shown(lambda: None)
+        self._until(lambda: self._in_the_way(self._shown()))
 
     def screenshot(self, path: Path) -> dict[str, Any]:
         """Save the screen as a PNG while Obsidian is the only app on it.
@@ -792,37 +832,35 @@ class AndroidDevice:
         """
         with _writing(path):
             path.parent.mkdir(parents=True, exist_ok=True)
-        width, height, pixels = self._until_shown(self._rendered_frame)
+        width, height, pixels = self._until(self._rendered_frame)
         with _writing(path):
             path.write_bytes(encode_png(width, height, pixels))
         return {"path": str(path), "width": width, "height": height}
 
     def _rendered_frame(self) -> tuple[int, int, bytes] | str:
         """A frame worth keeping, or what is wrong with the one captured."""
-        frame = parse_screencap(self.adb_bytes(["screencap"]))
-        # Another app may have appeared meanwhile: its pixels go no further.
-        if in_front := self._on_screen():
-            return in_front
+        before, frame, after = parse_capture(self.adb_bytes([CAPTURE_COMMAND]))
+        # Another app's pixels go no further than this. A switch away and back can
+        # fit inside one capture, and then only the layout count gives it away.
+        if problem := self._in_the_way(before) or self._in_the_way(after):
+            return problem
+        if before != after:
+            return "windows that keep changing"
         return "a blank frame" if is_blank_frame(*frame) else frame
 
-    def _until_shown(self, capture: Callable[[], Any]) -> Any:
-        """``capture()`` with Obsidian focused; retried while it returns a reason."""
+    def _until(self, attempt: Callable[[], Any]) -> Any:
+        """The first result of ``attempt`` that is not a reason to try again."""
         deadline = time.monotonic() + SCREEN_TIMEOUT
-        while True:
-            problem = self._on_screen()
-            if problem is None:
-                result = capture()
-                if not isinstance(result, str):
-                    return result
-                problem = result
+        while isinstance(result := attempt(), str):
             if time.monotonic() > deadline:
                 raise DeviceError(
-                    f"Obsidian was not showing on {self.serial} within "
-                    f"{SCREEN_TIMEOUT:.0f}s; the screen has {problem}.\n"
+                    f"Obsidian was not alone on screen on {self.serial} within "
+                    f"{SCREEN_TIMEOUT:.0f}s; the screen has {result}.\n"
                     "Unlock the device and open Obsidian, then retry:\n"
                     f"  adb -s {self.serial} shell am start -n {self.bundle}/.MainActivity"
                 )
             time.sleep(0.5)
+        return result
 
     async def provision_vault(
         self,

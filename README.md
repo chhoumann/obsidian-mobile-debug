@@ -261,7 +261,7 @@ omd android eval --probe ./probes/loaded.js
 omd android screenshot shot.png
 ```
 
-It waits until Obsidian is the only app on screen and has drawn something, and checks again after the capture. If another app got in the way meanwhile, it discards the picture and tries again. In split screen it stops and names the other app. Android captures the whole display, so the status bar, keyboard and notifications are in the picture too.
+It waits until Obsidian is the only app on screen and has drawn something. If another app appears while the picture is taken, even for a moment, `omd` discards it and tries again. In split screen it stops and names the other app. Android captures the whole display, so the status bar, keyboard and notifications are in the picture too.
 
 ### Capture console errors and crashes
 
