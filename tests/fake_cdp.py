@@ -8,6 +8,7 @@ with only the device itself simulated.
 import contextlib
 import json
 import threading
+import time
 from http import HTTPStatus
 
 ADB_SCRIPT = """#!/bin/sh
@@ -56,21 +57,43 @@ class FakeAdb:
         return self.log.read_text().splitlines()
 
 
+# What Obsidian's own WebView page reports once it is on screen.
+OBSIDIAN_PAGE = {
+    "type": "page",
+    "title": "Obsidian",
+    "url": "http://localhost/",
+    "description": json.dumps(
+        {
+            "attached": True,
+            "empty": False,
+            "height": 2400,
+            "screenX": 0,
+            "screenY": 0,
+            "visible": True,
+            "width": 1080,
+        }
+    ),
+}
+
+
 @contextlib.contextmanager
-def cdp_server(evaluate):
-    """A CDP page whose Runtime.evaluate answers with ``evaluate(expression)``."""
+def cdp_server(evaluate, targets=(OBSIDIAN_PAGE,), listing_delay=0.0):
+    """CDP targets whose Runtime.evaluate answers with ``evaluate(expression)``.
+
+    Target ``n`` listens on ``/devtools/page/<n>``.
+    """
     from websockets.exceptions import ConnectionClosed
     from websockets.sync.server import serve
 
     def process_request(connection, request):
         if request.path == "/json":
-            url = f"ws://127.0.0.1:{connection.local_address[1]}/devtools/page/1"
-            page = {
-                "type": "page",
-                "url": "app://obsidian.md",
-                "webSocketDebuggerUrl": url,
-            }
-            return connection.respond(HTTPStatus.OK, json.dumps([page]))
+            time.sleep(listing_delay)
+            base = f"ws://127.0.0.1:{connection.local_address[1]}/devtools/page"
+            listing = [
+                {**target, "webSocketDebuggerUrl": f"{base}/{index}"}
+                for index, target in enumerate(targets)
+            ]
+            return connection.respond(HTTPStatus.OK, json.dumps(listing))
 
     def handler(ws):
         with contextlib.suppress(ConnectionClosed):

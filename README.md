@@ -28,6 +28,8 @@ omd android verify --plugin my-plugin --repo . --logs-seconds 10
 
 The scratch vault stays on the phone for the next run. Add `--cleanup` to delete it once Obsidian is back in your own vault.
 
+No phone? [Use a throwaway emulator](#test-on-a-throwaway-android-emulator).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/workflow-dark.svg">
@@ -35,6 +37,36 @@ The scratch vault stays on the phone for the next run. Add `--cleanup` to delete
     <img src="docs/readme/workflow-light.svg" width="440" alt="omd runs on your computer. Over USB it reaches an iPhone, using the Web Inspector for diagnose, eval, reload and logs, and file transfer for deploy. Over adb it reaches an Android phone or emulator, using DevTools for diagnose, eval and reload, and adb for deploy and logs.">
   </picture>
 </p>
+
+## Test on a throwaway Android emulator
+
+`--ephemeral` boots a new Android 14 emulator, installs the official Obsidian app, tests your build in it, and erases the emulator when it finishes, fails or is stopped.
+
+```shell
+omd android doctor
+omd android verify --ephemeral --plugin my-plugin --repo .
+```
+
+`doctor` checks that your machine is ready and prints the command that fixes each problem. You need Java 21, an Android SDK and hardware acceleration (KVM on Linux). Without an SDK, `omd android setup --sdk-only` installs one. This has been tested on Linux x86_64, not yet on macOS.
+
+A run takes a few minutes, mostly for Android to boot. It uses its own adb server and ports, so it never touches a phone you have plugged in, and several runs can go at once. `omd` checks the APK's checksum and Obsidian's signature before installing it. Google Play services are turned off in the emulator, because on a busy machine they can stall and take Obsidian down with them.
+
+Seed your plugin's settings, run your own probe, and save a screenshot of each stage:
+
+```shell
+omd android verify --ephemeral --plugin my-plugin --repo . \
+  --data seed.json --probe ./probes/works.js --screenshot-dir shots
+```
+
+To run anything else, put it after `emulator --`. Inside, `adb` and every `omd android` command already point at the emulator, even if `adb` is not on your `PATH`. `omd` exits with your command's exit code, and stops anything the command left running, background jobs included.
+
+```shell
+omd android emulator -- npm run test:android
+```
+
+Without a command, `omd android emulator` opens your shell so you can try things by hand. The emulator is erased when you exit the shell.
+
+If a run cannot finish, or its command fails, `omd` keeps Android's log and prints where it is.
 
 ## Start with an AI coding agent
 
@@ -129,13 +161,13 @@ On iOS 17 and later this works over plain USB, without a `sudo` tunnel.
 
 ### Connect an Android device
 
-Turn on USB debugging, put `adb` on your `PATH` (or set `ADB=/path/to/adb`), and open Obsidian.
+Turn on USB debugging and open Obsidian on the device. `omd` finds `adb` on your `PATH` or in your Android SDK. To use another one, set `ADB=/path/to/adb`.
 
 ```shell
 omd android diagnose
 ```
 
-If you have no Android device, `setup` creates an emulator and installs Obsidian in it. It needs Java 21 or later.
+For an emulator that keeps running between commands, use `setup`. It creates the emulator and installs Obsidian in it. It needs Java 21 or later.
 
 ```shell
 omd android setup
@@ -155,7 +187,7 @@ Some defaults come from environment variables, and a flag overrides its variable
 | `AVD` | `--avd` | `obsidian-debug` |
 | `DEVICE` | `--device` | `pixel_6` (a hardware profile, not an adb serial) |
 | `OMD_ANDROID_STATE_DIR` | `--state-dir` | `${XDG_CACHE_HOME:-~/.cache}/obsidian-mobile-debug` |
-| `ANDROID_SDK_ROOT` | `--sdk-root` | `<state dir>/android-sdk` |
+| `ANDROID_SDK_ROOT` | `--sdk` | `<state dir>/android-sdk` |
 | `ANDROID_USER_HOME` | `--android-home` | `<state dir>/android-user` |
 | `OBSIDIAN_APK` | `--apk` | Latest official release |
 | `OBSIDIAN_SIGNER_SHA256` | `--signer-sha256` | Obsidian's signing certificate |
@@ -221,7 +253,15 @@ For anything longer, write a probe: a `.js` file holding one expression, usually
 omd android eval --probe ./probes/loaded.js
 ```
 
-`verify` accepts `--probe` more than once, and includes each result and its console output in the report. The bundled [`core_smoke`](src/obsidian_mobile_debug/probes/core_smoke.js) probe works with any plugin.
+`verify` accepts `--probe` more than once, and includes each result and its console output in [its report](#the-verify-report). The bundled [`core_smoke`](src/obsidian_mobile_debug/probes/core_smoke.js) probe works with any plugin.
+
+### Take a screenshot
+
+```shell
+omd android screenshot shot.png
+```
+
+It waits until Obsidian is the only app on screen and has drawn something. If another app appears while the picture is taken, even for a moment, `omd` discards it and tries again. In split screen it stops and names the other app. Android captures the whole display, so the status bar, keyboard and notifications are in the picture too.
 
 ### Capture console errors and crashes
 
@@ -262,11 +302,34 @@ Run each as `omd ios <command>` or `omd android <command>`, and add `--help` to 
 | `command <id>` | iOS | Run an Obsidian command by its ID. |
 | `backups` | iOS | List the backups `deploy` has made. |
 | `restore [--backup <dir>]` | iOS | Put a backup back, the newest by default. |
-| `setup` | Android | Create an emulator with Obsidian installed. |
+| `verify --ephemeral --plugin <id> --repo <path>` | Android | Test a build on a throwaway emulator. |
+| `emulator [-- <command>]` | Android | Run a command, or your shell, on a throwaway emulator. |
+| `doctor` | Android | Check your machine can run a throwaway emulator. |
+| `screenshot <file>` | Android | Save the screen as a PNG while it shows only Obsidian. |
+| `setup` | Android | Create an emulator with Obsidian that keeps running. |
 
 With several devices attached, pass `--device` or set `OMD_DEVICE` to an iPhone UDID or adb serial. Android also reads `ANDROID_SERIAL`. If you name none, `omd` lists them and stops.
 
-`pages` and `logs` print plain text unless you add `--json`, which also turns error messages into JSON.
+`pages`, `logs` and `doctor` print plain text unless you add `--json`, which also turns error messages into JSON.
+
+### The `verify` report
+
+`verify` prints one JSON object, also when the run fails.
+
+| Field | What it holds |
+|---|---|
+| `assertions` | `passed`, and `failures` as a list of reasons. |
+| `error` | Only there if the run could not finish. Details are on stderr. |
+| `vault` | The scratch vault's `name` and `path`. |
+| `device` | The device that ran the test. With `--ephemeral`, `device.emulator` adds `apk`, `obsidian`, `bootSeconds`, `readySeconds` and `teardown`, plus `failureLogcat` with the path of Android's log if the run could not finish. |
+| `provision.plugin.pushed` | For each plugin file, `ok` and its size and hash on the device (`bytes`, `sha256`) and in your build (`wantBytes`, `wantSha256`). |
+| `provision.plugin.files` | Android only: the names of the files. |
+| `runtime.plugin` | Whether the plugin is `enabled` and `instantiated`, and its `loadedVersion`. |
+| `probes` | For each probe, `ok`, `result` or `error`, `durationMs` and `console`. |
+| `logs` | Console output from `--logs-seconds`. |
+| `screenshots` | The `path`, `width` and `height` of each picture from `--screenshot-dir`. |
+
+`provision` reports the same `plugin` object at the top level. If a file differs on the device, neither command opens the vault.
 
 ### Exit codes
 
@@ -274,9 +337,9 @@ With several devices attached, pass `--device` or set `OMD_DEVICE` to an iPhone 
 |---|---|
 | `0` | The command succeeded. |
 | `1` | `omd` could not do the work, for example because no phone was found, a safety check refused, or `eval` threw. |
-| `2` | A check failed: a probe returned `ok: false`, or the plugin did not load. Unknown flags and missing required ones also exit 2. |
+| `2` | A check failed: a probe returned `ok: false`, the plugin did not load, or `doctor` found a problem. Unknown flags and missing required ones also exit 2. |
 
-In `verify`, a probe that throws counts as a failed check and exits 2.
+In `verify`, a probe that throws counts as a failed check and exits 2. `emulator` exits with the code of the command it ran.
 
 ## Safety
 
@@ -284,6 +347,7 @@ The vault on your phone holds your notes, so `omd` refuses risky writes unless y
 
 - `deploy`, `reload`, `provision` and `verify` write only to vaults with `test`, `scratch`, `debug` or `sandbox` as a word in the name. `--test-vault <name>` allows one more name, and `--confirm-real-vault` allows any.
 - `eval`, `command` and `restore` have no such check. `eval` and `command` act on whichever vault is open.
+- `omd` never taps on your own device. Only on a throwaway emulator does it close Android's dialogs about other apps that hang or crash.
 - `deploy` also stops if the vault open in Obsidian is not the one it would write to.
 - On iOS, `deploy` first backs up the plugin's folder to `~/.obsidian-mobile-debug/backups/` (or `OMD_BACKUP_DIR`). Android has no backups, so use a scratch vault there.
 - `provision --remove` and `verify --cleanup` delete a whole vault, including anything you added to it. They accept only `omd-scratch` and names ending in `-omd-scratch`, and no flag overrides that.

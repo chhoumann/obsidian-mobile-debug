@@ -54,10 +54,12 @@ NO_VAULT_MESSAGE = (
 
 # Obsidian defines the `app` global only once a vault is open. Without it the
 # page is either still starting or has settled on onboarding / the vault
-# chooser, which are the only states that prove no vault is open.
+# chooser, which are the only states that prove no vault is open. With it,
+# Obsidian still loads the enabled plugins and then the workspace; toggling a
+# plugin before layoutReady races that startup pass and can leave it unloaded.
 VAULT_STATE_JS = f"""(() => {{
     const path = localStorage.getItem({json.dumps(prov.SELECTED_VAULT_KEY)});
-    if (window.app) return {{settled: true, name: window.app.vault?.getName?.() ?? null, path}};
+    if (window.app) return {{settled: Boolean(window.app.workspace?.layoutReady), name: window.app.vault?.getName?.() ?? null, path}};
     const screen = document.querySelector(".mobile-onboarding-screen, .mobile-vault-chooser-screen");
     return {{settled: Boolean(screen), name: null, path}};
 }})()"""
@@ -261,23 +263,23 @@ async def in_vault(
     The caller must hold ``device.connect()``.
     """
     deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
-    attempts: list[str] = []
+    last_attempt = ""
     while True:
         matched = False
         try:
             async with device.page(console=console) as page:
                 identity = await read_vault_state(device, page)
                 if identity is None:
-                    attempts.append("Obsidian is starting")
+                    last_attempt = "Obsidian is starting"
                 elif expected is ANY_VAULT or identity["vaultName"] == expected:
                     matched = True
                     return await body(page, identity)
                 else:
-                    attempts.append(f"open vault is {identity['vaultName']!r}")
+                    last_attempt = f"open vault is {identity['vaultName']!r}"
         except TRANSIENT_ERRORS as exc:
             if matched:
                 raise
-            attempts.append(str(exc).split("\n")[0] or type(exc).__name__)
+            last_attempt = str(exc) or type(exc).__name__
         if time.monotonic() > deadline:
             if expected is ANY_VAULT:
                 target = "Obsidian did not finish starting"
@@ -287,7 +289,7 @@ async def in_vault(
                 target = f"Vault {expected!r} did not open"
             raise DeviceError(
                 f"{target} within {VAULT_SWITCH_TIMEOUT:.0f}s.\n"
-                f"Attempts: {attempts[-5:]}\n"
+                f"Last attempt: {last_attempt}\n"
                 "The app may be showing onboarding or the vault chooser - check the device screen."
             )
         await asyncio.sleep(RECONNECT_POLL_SECONDS)

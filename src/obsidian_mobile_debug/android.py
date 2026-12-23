@@ -18,7 +18,7 @@ works without a device. Broad ``except`` blocks re-raise ``DeviceError`` with
 a concrete next step on purpose: adb/CDP errors are opaque and the hint is the
 value.
 
-Android has no backup/restore path (adb push is not snapshot-verified), so
+Android has no backup/restore path (deploy never snapshots the plugin), so
 ``deploy`` targets a disposable scratch vault and requires --confirm-real-vault.
 """
 
@@ -27,19 +27,37 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
+import itertools
 import json
 import os
 import posixpath
+import re
 import shlex
+import shutil
+import struct
 import subprocess
 import sys
+import time
+import urllib.parse
+import zlib
+from collections.abc import Callable, Generator
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from . import provision as prov
-from .commands import cmd_eval, cmd_provision, cmd_reload, print_json
+from .commands import (
+    cmd_eval,
+    cmd_provision,
+    cmd_reload,
+    print_json,
+    require_verified,
+)
 from .device import (
     EVAL_TIMEOUT,
     NO_VAULT_MESSAGE,
+    VAULT_SWITCH_TIMEOUT,
     choose_device,
     guard_real_vault,
     in_vault,
@@ -50,6 +68,7 @@ from .device import (
     utc_now_iso,
 )
 from .errors import DeviceError, OmdError
+from .paths import user_path
 from .provision import validate_segment
 
 ALL_FILES_ACCESS_OP = "MANAGE_EXTERNAL_STORAGE"
@@ -63,14 +82,41 @@ DEVICE_HINT = (
 )
 
 
+# How Android titles its dialogs about an app that hangs or has crashed.
+APP_DIALOG = re.compile(r"Application (Not Responding|Error): ([^\s}]+)")
+# Everything on screen: a count of layouts, the focus, then the display and owner
+# of each app window.
+SHOWN_COMMAND = (
+    "dumpsys window visible-apps | "
+    "grep -E 'mLayoutSeq=|mCurrentFocus=|mSession=|package='"
+)
+# One screenshot with a look at the screen right before and right after it. All of
+# it runs on the device, so that a slow connection does not widen the gap.
+FRAME_MARK = b"--frame--\n"
+CAPTURE_COMMAND = (
+    f"{SHOWN_COMMAND}; echo {FRAME_MARK.decode().strip()}; "
+    f"screencap | gzip -1; {SHOWN_COMMAND}"
+)
+# As long as a vault switch may take: until it settles, frames can be blank.
+SCREEN_TIMEOUT = VAULT_SWITCH_TIMEOUT
+# Names the serial of the throwaway emulator a command runs on.
+THROWAWAY_ENV = "OMD_THROWAWAY_DEVICE"
+
+
 # ---------- pure helpers (no device, safe to import/unit-test) ----------
 def adb_bin() -> str:
     if configured := os.environ.get("ADB"):
         return configured
+    from .android_sdk import find_sdk
     from .android_setup import default_sdk_root
 
     candidate = default_sdk_root() / "platform-tools" / "adb"
-    return str(candidate) if candidate.is_file() else "adb"
+    if candidate.is_file():
+        return str(candidate)
+    if on_path := shutil.which("adb"):
+        return on_path
+    sdk = find_sdk()
+    return str(sdk.adb) if sdk and sdk.adb.is_file() else "adb"
 
 
 def forward_command(port: int, socket: str) -> list[str]:
@@ -109,12 +155,84 @@ def android_vault_dir(root: str, vault_name: str) -> str:
     return normalize_android_path(f"{root}/{vault_name}")
 
 
+# ---------- screen frames ----------
+def parse_screencap(data: bytes) -> tuple[int, int, bytes]:
+    """(width, height, RGBA pixels) from raw ``screencap`` output.
+
+    The pixels follow a header of width, height and format, plus a color space
+    since Android 9.
+    """
+    if len(data) >= 12:
+        width, height, pixel_format = struct.unpack_from("<3I", data)
+        header = len(data) - width * height * 4
+        if pixel_format == 1 and header in (12, 16):
+            return width, height, data[header:]
+    raise DeviceError(
+        "Android returned no usable screen image. Unlock the device, then retry."
+    )
+
+
+def is_blank_frame(width: int, height: int, pixels: bytes) -> bool:
+    """Whether everything between Android's status and navigation bars is one color.
+
+    Obsidian shows such a frame while it swaps pages. Even an empty note has
+    Obsidian's own toolbar.
+    """
+    row = width * 4
+    # The bars take up less than a twelfth of the height at either end.
+    margin = height // 12
+    content = pixels[margin * row : (height - margin) * row]
+    return content == content[:4] * (len(content) // 4)
+
+
+def encode_png(width: int, height: int, rgba: bytes) -> bytes:
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        checksum = zlib.crc32(kind + body)
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", checksum)
+
+    row = width * 4
+    # Each scanline starts with its filter type; 0 stores the pixels as they are.
+    scanlines = b"".join(
+        b"\0" + rgba[start : start + row] for start in range(0, len(rgba), row)
+    )
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">2I5B", width, height, 8, 6, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(scanlines))
+        + chunk(b"IEND", b"")
+    )
+
+
 # ---------- adb ----------
+@contextlib.contextmanager
+def _adb_errors(args: list[str], timeout: float) -> Generator[None]:
+    """Name the fix when adb is missing, hangs or refuses a command."""
+    command = " ".join(args)
+    try:
+        yield
+    except FileNotFoundError as exc:
+        raise DeviceError(
+            f"adb not found ({adb_bin()!r}). `omd android doctor` shows how to install it; "
+            "if it is installed, set ADB to its path."
+        ) from exc
+    except OSError as exc:
+        from .android_setup import cannot_run
+
+        raise DeviceError(cannot_run(adb_bin(), exc)) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DeviceError(
+            f"adb {command} did not finish within {timeout:.0f}s; the device transport "
+            "may be wedged (try `adb reconnect`)."
+        ) from exc
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr if isinstance(exc.stderr, str) else exc.stderr.decode()
+        raise DeviceError(f"adb {command} failed: {stderr.strip() or exc}") from exc
+
+
 def run_adb(
     args: list[str], *, check: bool = True, timeout: float = ADB_TIMEOUT
 ) -> subprocess.CompletedProcess[str]:
-    command = " ".join(args)
-    try:
+    with _adb_errors(args, timeout):
         return subprocess.run(
             [adb_bin(), *args],
             check=check,
@@ -122,18 +240,6 @@ def run_adb(
             capture_output=True,
             timeout=timeout,
         )
-    except FileNotFoundError as exc:
-        raise DeviceError(
-            f"adb not found ({adb_bin()!r}). Install Android platform-tools and/or set the ADB "
-            "environment variable to its path."
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise DeviceError(
-            f"adb {command} did not finish within {timeout:.0f}s; the device transport "
-            "may be wedged (try `adb reconnect`)."
-        ) from exc
-    except subprocess.CalledProcessError as exc:
-        raise DeviceError(f"adb {command} failed: {exc.stderr.strip() or exc}") from exc
 
 
 def open_device(args: argparse.Namespace) -> AndroidDevice:
@@ -148,41 +254,111 @@ def open_device(args: argparse.Namespace) -> AndroidDevice:
     return AndroidDevice(
         serial,
         args.bundle,
-        port=args.port,
+        port=getattr(args, "port", None),
         vault_root=getattr(args, "vault_root", prov.ANDROID_DEFAULT_ROOT),
+        disposable=os.environ.get(THROWAWAY_ENV) == serial,
     )
 
 
-def cdp_targets(port: int) -> list[dict[str, Any]]:
+def cdp_targets(port: int, timeout: float = EVAL_TIMEOUT) -> list[dict[str, Any]]:
+    """Every DevTools target of the app.
+
+    The WebView answers from the app's UI thread, so a busy page delays this as
+    long as it delays an evaluation, and callers give both the same limit.
+    """
     import urllib.request
 
     # CDP is an adb-forwarded loopback port, never reachable via a proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        return json.load(opener.open(f"http://localhost:{port}/json", timeout=10))
+        return json.load(opener.open(f"http://localhost:{port}/json", timeout=timeout))
     except Exception as exc:
         raise DeviceError(
             f"Could not read the CDP target list on localhost:{port}: {exc}\n"
-            "Is the WebView still alive? Re-run after confirming Obsidian is foregrounded."
+            "Obsidian may have been closed or killed. Open it and retry; "
+            "`adb logcat -d` shows why it stopped."
         ) from exc
 
 
-def discover_page_ws(port: int) -> tuple[str, str]:
-    targets = cdp_targets(port)
-    pages = [target for target in targets if target.get("type") == "page"]
-    if not pages:
-        raise DeviceError(
-            f"No CDP 'page' target found. Targets: {[t.get('type') for t in targets]}"
-        )
-    return pages[0]["webSocketDebuggerUrl"], pages[0].get("url", "")
+def page_metadata(target: dict[str, Any]) -> dict[str, Any]:
+    """WebView state (attached, empty, visible, size) from a target's description.
+
+    Android's WebView packs it into ``description`` as a JSON string. Anything
+    else there says nothing about the page, so it reads as no metadata.
+    """
+    try:
+        metadata = json.loads(target.get("description") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def is_live_obsidian_page(target: dict[str, Any]) -> bool:
+    """Whether a target is Obsidian's own page, on screen.
+
+    Obsidian serves its app from ``http://localhost/``. Its sidebars can add
+    ``about:blank`` pages, and startup can leave a second localhost page that
+    never attached to a view.
+    """
+    url = urllib.parse.urlsplit(target.get("url") or "")
+    metadata = page_metadata(target)
+    return (
+        target.get("type") == "page"
+        and url.scheme in {"http", "https"}
+        and url.netloc == "localhost"
+        and metadata.get("attached") is not False
+        and metadata.get("empty") is not True
+    )
+
+
+def describe_target(target: dict[str, Any]) -> str:
+    metadata = page_metadata(target)
+    parts = [
+        str(target.get("type")),
+        target.get("url") or "(no url)",
+        repr(target.get("title") or ""),
+    ]
+    if "width" in metadata and "height" in metadata:
+        parts.append(f"{metadata['width']}x{metadata['height']}")
+    parts += [
+        f"{key}={json.dumps(metadata[key])}"
+        for key in ("attached", "empty", "visible")
+        if key in metadata
+    ]
+    return " | ".join(parts)
+
+
+def select_obsidian_page(targets: list[dict[str, Any]]) -> dict[str, Any]:
+    """The one live Obsidian page; none or several is an error, never a guess."""
+    live = [target for target in targets if is_live_obsidian_page(target)]
+    if len(live) == 1:
+        return live[0]
+    if live:
+        problem = f"Found {len(live)} live Obsidian pages, expected one."
+        listed, heading = live, "Candidates"
+        fix = "Force-stop and reopen Obsidian"
+    else:
+        problem = "No live Obsidian page among the app's WebViews."
+        listed, heading = targets, "CDP targets"
+        fix = "Bring Obsidian to the foreground and wait for it to load"
+    listing = "\n".join(f"  {describe_target(target)}" for target in listed)
+    raise DeviceError(
+        f"{problem}\n{heading}:\n{listing or '  (none)'}\n"
+        f"{fix}, then check with `omd android pages`."
+    )
+
+
+def discover_page_ws(port: int, timeout: float = EVAL_TIMEOUT) -> tuple[str, str]:
+    page = select_obsidian_page(cdp_targets(port, timeout))
+    return page["webSocketDebuggerUrl"], page["url"]
 
 
 # ---------- shared CDP eval ----------
-def _cdp_connect(ws_url: str) -> Any:
+def _cdp_connect(ws_url: str, timeout: float = EVAL_TIMEOUT) -> Any:
     from websockets.asyncio.client import connect
 
     # Same loopback port as cdp_targets: never via a proxy.
-    return connect(ws_url, max_size=None, open_timeout=20, proxy=None)
+    return connect(ws_url, max_size=None, open_timeout=timeout, proxy=None)
 
 
 async def ev(
@@ -192,8 +368,8 @@ async def ev(
     eval_timeout: float = EVAL_TIMEOUT,
     await_promise: bool = True,
 ) -> Any:
-    ws_url, _url = discover_page_ws(port)
-    async with _cdp_connect(ws_url) as ws:
+    ws_url, _url = discover_page_ws(port, eval_timeout)
+    async with _cdp_connect(ws_url, eval_timeout) as ws:
         return await _evaluate(ws, expr, eval_timeout, await_promise)
 
 
@@ -320,8 +496,8 @@ async def ev_with_console(
     the raised exception.
     """
     events = events if events is not None else []
-    ws_url, _url = discover_page_ws(port)
-    async with _cdp_connect(ws_url) as ws:
+    ws_url, _url = discover_page_ws(port, eval_timeout)
+    async with _cdp_connect(ws_url, eval_timeout) as ws:
         value = await _evaluate(ws, expr, eval_timeout, True, events)
         if drain_seconds:
             with contextlib.suppress(TimeoutError):
@@ -359,6 +535,57 @@ class AndroidPage:
         return await capture_console_events(self.port, seconds)
 
 
+@contextlib.contextmanager
+def _writing(path: Path) -> Generator[None]:
+    try:
+        yield
+    except OSError as exc:
+        raise OmdError(
+            f"Cannot write {path}: {exc.strerror}. Choose another path."
+        ) from exc
+
+
+@dataclass(frozen=True)
+class Shown:
+    """What Android has on screen; equal to another only if nothing moved between."""
+
+    focus: str
+    packages: frozenset[str]
+    # Goes up each time Android lays out windows.
+    layouts: tuple[str, ...]
+
+
+def parse_shown(output: str) -> Shown:
+    """Read the output of ``SHOWN_COMMAND``."""
+    lines = output.splitlines()
+    focus = [line.strip() for line in lines if "mCurrentFocus=" in line]
+    packages, display = set(), None
+    for line in lines:
+        if on := re.search(r"mDisplayId=(\d+) .*mSession=", line):
+            display = on[1]
+        # screencap captures display 0; others may show anything.
+        elif display == "0" and (owner := re.search(r"\bpackage=(\S+)", line)):
+            packages.add(owner[1])
+    return Shown(
+        # An unused display reports no focus.
+        focus="\n".join(line for line in focus if not line.endswith("=null")),
+        packages=frozenset(packages),
+        layouts=tuple(re.findall(r"mLayoutSeq=(\d+)", output)),
+    )
+
+
+def parse_capture(output: bytes) -> tuple[Shown, tuple[int, int, bytes], Shown]:
+    """Read the output of ``CAPTURE_COMMAND``: before, the frame, after."""
+    before, _, rest = output.partition(FRAME_MARK)
+    unzip = zlib.decompressobj(wbits=31)  # gzip
+    try:
+        frame = parse_screencap(unzip.decompress(rest))
+    except zlib.error:
+        frame = parse_screencap(b"")
+    after = unzip.unused_data
+    return parse_shown(before.decode()), frame, parse_shown(after.decode())
+
+
 # ---------- the device ----------
 class AndroidDevice:
     """One adb serial: CDP for the page, adb shell/push for vault files."""
@@ -372,8 +599,11 @@ class AndroidDevice:
         *,
         port: int | None = None,
         vault_root: str = prov.ANDROID_DEFAULT_ROOT,
+        disposable: bool = False,
     ):
         self.serial = serial
+        # omd created this device and will erase it, so it may tap the screen.
+        self.disposable = disposable
         self.bundle = bundle
         self.requested_port = port
         self.vault_root = vault_root
@@ -383,6 +613,14 @@ class AndroidDevice:
         self, args: list[str], *, check: bool = True
     ) -> subprocess.CompletedProcess[str]:
         return run_adb(["-s", self.serial, *args], check=check)
+
+    def adb_bytes(self, command: list[str]) -> bytes:
+        """Raw stdout of ``adb exec-out``, which never rewrites line endings."""
+        args = ["-s", self.serial, "exec-out", *command]
+        with _adb_errors(args, ADB_TIMEOUT):
+            return subprocess.run(
+                [adb_bin(), *args], check=True, capture_output=True, timeout=ADB_TIMEOUT
+            ).stdout
 
     def adb_out(self, args: list[str], *, check: bool = True) -> str:
         return self.run_adb(args, check=check).stdout.strip()
@@ -411,7 +649,8 @@ class AndroidDevice:
                 return name, int(pid)
         if unix_table:
             raise DeviceError(
-                f"No WebView socket for {self.bundle} (PID {' '.join(pids)})."
+                f"No WebView socket for {self.bundle} (PID {' '.join(pids)}). "
+                "Obsidian may still be opening; retry in a few seconds."
             )
         # /proc/net/unix unreadable: assume the first app pid owns the socket.
         return f"webview_devtools_remote_{pids[0]}", int(pids[0])
@@ -521,11 +760,123 @@ class AndroidDevice:
             tmp.flush()
             self.run_adb(["push", tmp.name, device_path])
 
-    def push_plugin_files(self, plugin_dir: str, files: dict[str, str]) -> None:
-        """adb-push resolved plugin artifacts into an on-device plugin dir."""
+    def push_plugin_files(
+        self, plugin_dir: str, files: dict[str, str]
+    ) -> dict[str, dict[str, Any]]:
+        """Push plugin artifacts, then compare size and hash on the device."""
         self.adb_out(["shell", "mkdir", "-p", shlex.quote(plugin_dir)])
+        pushed = {}
         for name, path in files.items():
-            self.run_adb(["push", str(path), f"{plugin_dir}/{name}"])
+            remote = f"{plugin_dir}/{name}"
+            local = Path(path).read_bytes()
+            self.run_adb(["push", str(path), remote])
+            size = int(self.adb_out(["shell", "stat", "-c", "%s", shlex.quote(remote)]))
+            digest = self.adb_out(["shell", "sha256sum", shlex.quote(remote)])
+            sha256, want = digest.split()[0], hashlib.sha256(local).hexdigest()
+            pushed[name] = {
+                "bytes": size,
+                "wantBytes": len(local),
+                "sha256": sha256,
+                "wantSha256": want,
+                "ok": size == len(local) and sha256 == want,
+            }
+        return pushed
+
+    # ---------- the screen ----------
+    def _shown(self) -> Shown:
+        return parse_shown(self.adb_out(["shell", SHOWN_COMMAND], check=False))
+
+    def _dialog_about_another_app(self, focus: str) -> re.Match[str] | None:
+        """Android's crash or hang dialog, unless it is about Obsidian: a finding."""
+        dialog = APP_DIALOG.search(focus)
+        about = dialog[2].split(":")[0] if dialog else self.bundle
+        return dialog if about != self.bundle else None
+
+    def _close_dialog(self, dialog: re.Match[str]) -> None:
+        """Tap Wait for an app that hangs, or Close app for one that crashed.
+
+        A busy machine can make Android's own apps do either after a cold boot.
+        Only for a disposable device: omd never taps on a person's own.
+        """
+        layout = self.adb_out(
+            ["exec-out", "uiautomator", "dump", "/dev/tty"], check=False
+        )
+        name = "aerr_wait" if dialog[1] == "Not Responding" else "aerr_close"
+        button = re.search(
+            rf'resource-id="android:id/{name}"[^>]*'
+            r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
+            layout,
+        )
+        # The dialog can close by itself; never tap whatever is behind it.
+        if button and dialog[0] in self._shown().focus:
+            left, top, right, bottom = map(int, button.groups())
+            x, y = (left + right) // 2, (top + bottom) // 2
+            self.run_adb(["shell", "input", "tap", str(x), str(y)])
+
+    def _in_the_way(self, shown: Shown) -> str | None:
+        """None when Obsidian is the only app on screen, else what is in the way.
+
+        The focus alone is not enough: it moves to Obsidian when a switch starts,
+        while the app before it is still sliding away.
+        """
+        if dialog := self._dialog_about_another_app(shown.focus):
+            if self.disposable:
+                self._close_dialog(dialog)
+                return shown.focus
+            return f'the dialog "{dialog[0]}" (answer it on the device)'
+        windows = shown.focus.splitlines()
+        if not windows or any(f" {self.bundle}/" not in line for line in windows):
+            return shown.focus or "no focused window"
+        if shown.packages != {self.bundle}:
+            others = ", ".join(sorted(shown.packages - {self.bundle})) or "no app"
+            return f"{others} next to Obsidian"
+        return None
+
+    def wait_until_on_screen(self) -> None:
+        self._until(lambda: self._in_the_way(self._shown()))
+
+    def screenshot(self, path: Path) -> dict[str, Any]:
+        """Save the screen as a PNG while Obsidian is the only app on it.
+
+        Android captures the whole display, so its bars, the keyboard and
+        notifications are in the picture too.
+        """
+        with _writing(path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        width, height, pixels = self._until(self._rendered_frame)
+        with _writing(path):
+            path.write_bytes(encode_png(width, height, pixels))
+        return {"path": str(path), "width": width, "height": height}
+
+    def _rendered_frame(self) -> tuple[int, int, bytes] | str:
+        """A frame worth keeping, or what is wrong with the one captured."""
+        before, frame, after = parse_capture(self.adb_bytes([CAPTURE_COMMAND]))
+        # Another app's pixels go no further than this. A switch away and back can
+        # fit inside one capture, and then only the layout count gives it away.
+        if problem := self._in_the_way(before) or self._in_the_way(after):
+            return problem
+        if before != after:
+            return "windows that keep changing"
+        return "a blank frame" if is_blank_frame(*frame) else frame
+
+    def _until(self, attempt: Callable[[], Any]) -> Any:
+        """The first result of ``attempt`` that is not a reason to try again."""
+        deadline = time.monotonic() + SCREEN_TIMEOUT
+        while isinstance(result := attempt(), str):
+            if time.monotonic() > deadline:
+                raise DeviceError(
+                    f"Obsidian was not alone on screen on {self.serial} within "
+                    f"{SCREEN_TIMEOUT:.0f}s; the screen has {result}.\n"
+                    + (
+                        "The machine may be overloaded; retry when it is less busy."
+                        if self.disposable
+                        else "Unlock the device and open Obsidian, then retry:\n"
+                        f"  adb -s {self.serial} shell am start "
+                        f"-n {self.bundle}/.MainActivity"
+                    )
+                )
+            time.sleep(0.5)
+        return result
 
     async def provision_vault(
         self,
@@ -534,7 +885,7 @@ class AndroidDevice:
         files: dict[str, str] | None,
         data_seed: bytes | None,
     ) -> dict[str, Any]:
-        """Skeleton + plugin artifacts over adb (adb push is not byte-verified)."""
+        """Skeleton + plugin artifacts over adb; the artifacts are hash-verified."""
         vault_path = self.vault_dir(vault_name)
         skeleton = prov.vault_skeleton(plugin, data_seed)
         existing = self.existing_vault_files(vault_path)
@@ -545,8 +896,11 @@ class AndroidDevice:
         plugin_report: dict[str, Any] | None = None
         if files and plugin is not None:
             plugin_dir = f"{vault_path}/.obsidian/plugins/{plugin}"
-            self.push_plugin_files(plugin_dir, files)
-            plugin_report = {"pluginDir": plugin_dir, "files": sorted(files)}
+            plugin_report = {
+                "pluginDir": plugin_dir,
+                "files": sorted(files),
+                "pushed": self.push_plugin_files(plugin_dir, files),
+            }
         return {
             "vaultPath": vault_path,
             "wrote": [entry.relpath for entry in to_write],
@@ -566,11 +920,17 @@ class AndroidDevice:
 async def cmd_pages(device: AndroidDevice, args: argparse.Namespace) -> int:
     async with device.connect() as evidence:
         targets = cdp_targets(evidence["cdpPort"])
+    selected = None
+    try:
+        selected = select_obsidian_page(targets)
+    except DeviceError as exc:
+        # The full listing follows; every other command would stop here.
+        print(str(exc).splitlines()[0], file=sys.stderr)
     if args.json:
-        print_json(targets)
+        print_json([{**target, "selected": target is selected} for target in targets])
     else:
         for target in targets:
-            print(target.get("type"), "|", (target.get("url", "") or "")[:70])
+            print("*" if target is selected else " ", describe_target(target))
     return 0
 
 
@@ -580,7 +940,9 @@ async def cmd_diagnose(device: AndroidDevice, args: argparse.Namespace) -> int:
 
     async with device.connect() as evidence:
         state = await in_vault(device, runtime)
-    print_json({**evidence, "runtime": state})
+        page = select_obsidian_page(cdp_targets(evidence["cdpPort"]))
+    selected = {"url": page["url"], "title": page.get("title"), **page_metadata(page)}
+    print_json({**evidence, "page": selected, "runtime": state})
     if not state.get("vaultOpen"):
         print(NO_VAULT_MESSAGE, file=sys.stderr)
     return 0
@@ -611,9 +973,11 @@ async def cmd_deploy(device: AndroidDevice, args: argparse.Namespace) -> int:
                 "Open the target vault in Obsidian Android, then rerun deploy."
             )
         target = f"{vault_path}/.obsidian/plugins/{args.plugin}"
-        device.push_plugin_files(target, files)
+        pushed = device.push_plugin_files(target, files)
+        require_verified(pushed)
         return {
             "deployTarget": target,
+            "pushed": pushed,
             "enable": await reload_plugin(page, args.plugin),
             "runtimeAfter": await read_runtime_state(page, args.plugin),
         }
@@ -670,10 +1034,33 @@ async def cmd_logs(device: AndroidDevice, args: argparse.Namespace) -> int:
     return 0
 
 
-async def cmd_verify(device: AndroidDevice, args: argparse.Namespace) -> int:
+async def cmd_screenshot(device: AndroidDevice, args: argparse.Namespace) -> int:
+    print_json(device.screenshot(user_path(args.file)))
+    return 0
+
+
+async def cmd_verify(
+    device: AndroidDevice,
+    args: argparse.Namespace,
+    evidence: dict[str, Any] | None = None,
+) -> int:
     from .verify import run_verify
 
-    return await run_verify(device, args)
+    if not args.screenshot_dir:
+        return await run_verify(device, args, evidence=evidence)
+    directory = user_path(args.screenshot_dir)
+    with _writing(directory):
+        directory.mkdir(parents=True, exist_ok=True)
+    # Numbered so the files sort in the order they were taken.
+    count = itertools.count(1)
+    return await run_verify(
+        device,
+        args,
+        evidence=evidence,
+        screenshot=lambda label: device.screenshot(
+            directory / f"{next(count):02}-{label}.png"
+        ),
+    )
 
 
 # ---------- dispatch ----------
@@ -686,7 +1073,30 @@ _COMMANDS = {
     "provision": cmd_provision,
     "verify": cmd_verify,
     "logs": cmd_logs,
+    "screenshot": cmd_screenshot,
 }
+
+
+def _check_ephemeral_flags(args: argparse.Namespace) -> None:
+    if args.ephemeral:
+        clash = [
+            flag
+            for flag, given in (
+                ("--device", args.device),
+                ("--keep-vault", args.keep_vault),
+                ("--cleanup", args.cleanup),
+            )
+            if given
+        ]
+        if clash:
+            raise OmdError(
+                f"--ephemeral boots its own emulator and erases it afterwards, so "
+                f"{' and '.join(clash)} cannot apply. Drop one or the other."
+            )
+        # The whole device goes away; there is no vault to return to.
+        args.keep_vault = True
+    elif args.sdk or args.apk:
+        raise OmdError("--sdk and --apk only apply together with --ephemeral.")
 
 
 def dispatch(args: argparse.Namespace) -> int:
@@ -697,5 +1107,21 @@ def dispatch(args: argparse.Namespace) -> int:
         # Running it directly also lets KeyboardInterrupt reach its emulator
         # cleanup path instead of marooning work in an executor thread.
         return setup_from_args(args)
+    if args.cmd == "doctor":
+        from .android_sdk import doctor
+
+        return doctor(args)
+    if args.cmd == "emulator":
+        from .android_emulator import cmd_emulator
+
+        return cmd_emulator(args)
+    if args.cmd == "verify":
+        _check_ephemeral_flags(args)
+        if args.ephemeral:
+            from .android_emulator import ThrowawayAndroid
+
+            device = ThrowawayAndroid(args)
+            evidence = {"emulator": device.report}
+            return asyncio.run(cmd_verify(device, args, evidence))
     device = open_device(args)
     return asyncio.run(_COMMANDS[args.cmd](device, args))

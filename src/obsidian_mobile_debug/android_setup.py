@@ -14,21 +14,24 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .errors import OmdError
+from .paths import user_path
 
 COMMANDLINE_TOOLS_VERSION = "23.0"
 COMMANDLINE_TOOLS_REVISION = "16111833"
@@ -90,26 +93,26 @@ class ReleaseAsset:
 
 @dataclass(frozen=True)
 class SetupConfig:
-    backend: str
     api: int
     abi: str
     avd: str
-    device: str
     bundle: str
     gpu: str
     sdk_root: Path
     android_home: Path
     state_dir: Path
-    apk: Path | None
-    acceleration: str
-    adb_timeout: float
-    boot_timeout: float
     console_port: int
-    adb_port: int
-    reset: bool
-    timeout_multiplier: int
-    signer_sha256: str
-    acknowledge_privileged_container: bool
+    backend: str = "emulator"
+    device: str = "pixel_6"
+    apk: Path | None = None
+    acceleration: str = "auto"
+    adb_timeout: float = 1200
+    boot_timeout: float = 2400
+    adb_port: int = 5555
+    reset: bool = False
+    timeout_multiplier: int = 50
+    signer_sha256: str = OBSIDIAN_SIGNER_SHA256
+    acknowledge_privileged_container: bool = False
 
     @property
     def serial(self) -> str:
@@ -143,11 +146,16 @@ class SetupConfig:
         return env
 
 
-def _default_state_dir(environ: Mapping[str, str] = os.environ) -> Path:
+def default_state_dir(environ: Mapping[str, str] = os.environ) -> Path:
     if environ.get("OMD_ANDROID_STATE_DIR"):
-        return Path(environ["OMD_ANDROID_STATE_DIR"]).expanduser()
+        return user_path(environ["OMD_ANDROID_STATE_DIR"])
     cache = Path(environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return cache / "obsidian-mobile-debug"
+
+
+def host_abi() -> str:
+    machine = platform.machine().lower()
+    return "arm64-v8a" if machine in {"arm64", "aarch64"} else "x86_64"
 
 
 def default_sdk_root(
@@ -155,11 +163,11 @@ def default_sdk_root(
 ) -> Path:
     """The SDK setup installs and the runtime commands take adb from."""
     if environ.get("ANDROID_SDK_ROOT"):
-        return Path(environ["ANDROID_SDK_ROOT"]).expanduser()
+        return user_path(environ["ANDROID_SDK_ROOT"])
     homebrew = Path("/opt/homebrew/share/android-commandlinetools")
     if platform.system() == "Darwin" and homebrew.exists():
         return homebrew
-    return (state_dir or _default_state_dir(environ)) / "android-sdk"
+    return (state_dir or default_state_dir(environ)) / "android-sdk"
 
 
 def config_from_args(args: Any) -> SetupConfig:
@@ -208,30 +216,21 @@ def config_from_args(args: Any) -> SetupConfig:
                 "isolated test host. ADB remains bound to 127.0.0.1."
             )
 
-    state_dir = (
-        Path(args.state_dir).expanduser() if args.state_dir else _default_state_dir()
-    )
+    state_dir = user_path(args.state_dir) if args.state_dir else default_state_dir()
     sdk_root = (
-        Path(args.sdk_root).expanduser()
+        user_path(args.sdk_root)
         if args.sdk_root
         else default_sdk_root(state_dir=state_dir)
     )
     android_home = (
-        Path(args.android_home).expanduser()
+        user_path(args.android_home)
         if args.android_home
         else state_dir / "android-user"
     )
-    abi = args.abi
-    if abi == "auto":
-        abi = (
-            "arm64-v8a"
-            if platform.machine().lower() in {"arm64", "aarch64"}
-            else "x86_64"
-        )
     return SetupConfig(
         backend=backend,
         api=args.api,
-        abi=abi,
+        abi=host_abi() if args.abi == "auto" else args.abi,
         avd=args.avd,
         device=args.device,
         bundle=args.bundle,
@@ -239,7 +238,7 @@ def config_from_args(args: Any) -> SetupConfig:
         sdk_root=sdk_root,
         android_home=android_home,
         state_dir=state_dir,
-        apk=Path(args.apk).expanduser().resolve() if args.apk else None,
+        apk=user_path(args.apk).resolve() if args.apk else None,
         acceleration=args.acceleration,
         adb_timeout=args.adb_timeout,
         boot_timeout=args.boot_timeout,
@@ -250,6 +249,16 @@ def config_from_args(args: Any) -> SetupConfig:
         signer_sha256=signer_sha256,
         acknowledge_privileged_container=acknowledge_container,
     )
+
+
+def cannot_run(executable: str | Path, exc: OSError) -> str:
+    """Why a program did not start, and what to do about it."""
+    if isinstance(exc, FileNotFoundError):
+        return f"Required executable not found: {executable}"
+    if isinstance(exc, PermissionError):
+        fix = shlex.join(["chmod", "+x", str(executable)])
+        return f"{executable} is not executable. Fix: {fix}"
+    return f"Cannot run {executable}: {exc.strerror}"
 
 
 def run(
@@ -273,8 +282,8 @@ def run(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-    except FileNotFoundError as exc:
-        raise SetupError(f"Required executable not found: {rendered[0]}") from exc
+    except OSError as exc:
+        raise SetupError(cannot_run(rendered[0], exc)) from exc
     except subprocess.TimeoutExpired as exc:
         raise SetupError(f"Timed out after {timeout}s: {' '.join(rendered)}") from exc
     except subprocess.CalledProcessError as exc:
@@ -304,7 +313,8 @@ def _download(url: str, destination: Path) -> None:
     request = urllib.request.Request(
         url, headers={"User-Agent": "obsidian-mobile-debug"}
     )
-    temporary = destination.with_suffix(destination.suffix + ".part")
+    # Per process, so concurrent runs never write into each other's download.
+    temporary = destination.with_name(f"{destination.name}.{os.getpid()}.part")
     try:
         # URL and redirect destination are constrained to the HTTPS allowlist.
         with (
@@ -316,9 +326,12 @@ def _download(url: str, destination: Path) -> None:
             _validate_download_url(response.geturl())
             shutil.copyfileobj(response, output)
         temporary.replace(destination)
-    except Exception:
+    except urllib.error.URLError as exc:
+        raise SetupError(
+            f"Could not download {url}: {exc}\nCheck the network, then retry."
+        ) from exc
+    finally:
         temporary.unlink(missing_ok=True)
-        raise
 
 
 def _commandline_tools_spec() -> tuple[str, str]:
@@ -407,7 +420,23 @@ def ensure_commandline_tools(config: SetupConfig) -> Path:
     return sdkmanager
 
 
+@contextlib.contextmanager
+def sdk_lock(state_dir: Path) -> Generator[None]:
+    """One SDK install at a time; others wait. sdkmanager does not guard itself."""
+    import fcntl
+
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with (state_dir / "sdk.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def ensure_sdk(config: SetupConfig) -> dict[str, Path]:
+    with sdk_lock(config.state_dir):
+        return _ensure_sdk(config)
+
+
+def _ensure_sdk(config: SetupConfig) -> dict[str, Path]:
     sdkmanager = ensure_commandline_tools(config)
     packages = [
         "platform-tools",
@@ -468,6 +497,10 @@ def ensure_avd(config: SetupConfig, avdmanager: Path, emulator: Path) -> None:
             env=config.env,
             timeout=60,
         )
+    create_avd(config, avdmanager)
+
+
+def create_avd(config: SetupConfig, avdmanager: Path) -> None:
     run(
         [
             avdmanager,
@@ -967,11 +1000,18 @@ def latest_obsidian_asset() -> ReleaseAsset:
             "User-Agent": "obsidian-mobile-debug",
         },
     )
-    # This request is fixed to the official GitHub HTTPS API endpoint.
-    with urllib.request.urlopen(  # nosec B310
-        request, timeout=30
-    ) as response:
-        return select_release_asset(json.load(response))
+    try:
+        # This request is fixed to the official GitHub HTTPS API endpoint.
+        with urllib.request.urlopen(  # nosec B310
+            request, timeout=30
+        ) as response:
+            releases = json.load(response)
+    except urllib.error.URLError as exc:
+        raise SetupError(
+            f"Could not ask GitHub for the latest Obsidian release: {exc}\n"
+            "Check the network and retry, or pass a downloaded APK with --apk <file>."
+        ) from exc
+    return select_release_asset(releases)
 
 
 def verify_apk_signature(
@@ -995,16 +1035,25 @@ def verify_apk_signature(
     return {"signerSha256": signer, "schemeV2": "true"}
 
 
-def obtain_apk(config: SetupConfig, apksigner: Path) -> tuple[Path, dict[str, str]]:
-    if config.apk:
-        if not config.apk.is_file():
-            raise SetupError(f"OBSIDIAN_APK does not exist: {config.apk}")
-        apk = config.apk
+def obtain_apk(
+    local: Path | None,
+    state_dir: Path,
+    apksigner: Path,
+    signer_sha256: str = OBSIDIAN_SIGNER_SHA256,
+) -> tuple[Path, dict[str, str]]:
+    """A verified Obsidian APK: ``local``, or the latest release (cached)."""
+    if local:
+        if not local.is_file():
+            raise SetupError(
+                f"The Obsidian APK {local} does not exist.\n"
+                "Correct --apk, or leave it out to use the latest official release."
+            )
+        apk = local
         version = "local"
         expected_digest = _hash_file(apk, "sha256")
     else:
         asset = latest_obsidian_asset()
-        apk = config.state_dir / "downloads" / asset.name
+        apk = state_dir / "downloads" / asset.name
         version = asset.version
         expected_digest = asset.sha256
         if not apk.exists() or _hash_file(apk, "sha256") != expected_digest:
@@ -1014,7 +1063,7 @@ def obtain_apk(config: SetupConfig, apksigner: Path) -> tuple[Path, dict[str, st
         raise SetupError(
             f"Obsidian APK digest mismatch: expected {expected_digest}, got {actual_digest}"
         )
-    signature = verify_apk_signature(apksigner, apk, config.signer_sha256)
+    signature = verify_apk_signature(apksigner, apk, signer_sha256)
     return apk, {
         "version": version,
         "sha256": actual_digest,
@@ -1343,7 +1392,9 @@ def verify_android_sandbox(
     )
     if not webview_package:
         raise SetupError("Could not identify the active Android WebView package")
+    app_version = re.search(r"\bversionName=(\S+)", package)
     return {
+        "appVersion": app_version.group(1) if app_version else None,
         "packageUid": package_uid,
         "processUid": process_uid,
         "webviewMultiprocess": True,
@@ -1477,12 +1528,12 @@ def _assert_cdp_health(config: SetupConfig, adb: Path, app_pid: int) -> None:
         )
 
 
-def capture_failure_diagnostics(config: SetupConfig, adb: Path) -> Path | None:
+def capture_failure_diagnostics(adb: Path, serial: str, path: Path) -> Path | None:
     """Persist isolated-runtime logcat before failure cleanup removes access."""
     try:
         result = _adb(
             adb,
-            config.serial,
+            serial,
             "logcat",
             "-d",
             "-v",
@@ -1492,7 +1543,6 @@ def capture_failure_diagnostics(config: SetupConfig, adb: Path) -> Path | None:
         )
         if not result.stdout.strip():
             return None
-        path = config.state_dir / f"{config.avd}-failure-logcat.txt"
         path.write_text(result.stdout)
         path.chmod(0o600)
         return path
@@ -1550,7 +1600,9 @@ def setup(config: SetupConfig) -> dict[str, Any]:
         elif acceleration == "off":
             webview_flags = configure_webview_flags(config, tools["adb"])
 
-        apk, apk_report = obtain_apk(config, tools["apksigner"])
+        apk, apk_report = obtain_apk(
+            config.apk, config.state_dir, tools["apksigner"], config.signer_sha256
+        )
         app_pid, socket = install_and_launch(config, tools["adb"], apk)
         sandbox_report = verify_android_sandbox(config, tools["adb"], app_pid)
         cdp_report = verify_cdp_runtime(config, tools["adb"], app_pid, socket)
@@ -1622,7 +1674,11 @@ def setup(config: SetupConfig) -> dict[str, Any]:
             },
         }
     except BaseException:
-        diagnostics = capture_failure_diagnostics(config, tools["adb"])
+        diagnostics = capture_failure_diagnostics(
+            tools["adb"],
+            config.serial,
+            config.state_dir / f"{config.avd}-failure-logcat.txt",
+        )
         if diagnostics:
             print(f"failure logcat: {diagnostics}", file=sys.stderr, flush=True)
         if pid is not None:
@@ -1634,7 +1690,12 @@ def setup(config: SetupConfig) -> dict[str, Any]:
 
 def setup_from_args(args: Any) -> int:
     try:
-        report = setup(config_from_args(args))
+        config = config_from_args(args)
+        if args.sdk_only:
+            ensure_sdk(config)
+            report = {"ok": True, "sdkRoot": str(config.sdk_root)}
+        else:
+            report = setup(config)
     except KeyboardInterrupt:
         print(
             "Android setup interrupted; launched runtime cleanup completed",

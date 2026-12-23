@@ -38,11 +38,22 @@ def test_adb_bin_env_override(monkeypatch):
     assert android.adb_bin() == "/opt/tools/adb"
 
 
-def test_adb_bin_default(monkeypatch):
-    monkeypatch.delenv("ADB", raising=False)
-    monkeypatch.delenv("ANDROID_SDK_ROOT", raising=False)
-    monkeypatch.setattr(android_setup.Path, "is_file", lambda _self: False)
+def test_adb_bin_prefers_path_then_a_discovered_sdk(monkeypatch, tmp_path):
+    for name in ("ADB", "ANDROID_SDK_ROOT", "ANDROID_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("OMD_ANDROID_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.setattr(android_setup.Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(android_setup.platform, "system", lambda: "Linux")
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
     assert android.adb_bin() == "adb"
+
+    studio = tmp_path / "Android/Sdk/platform-tools/adb"
+    on_path = tmp_path / "bin/adb"
+    for adb in (studio, on_path):
+        adb.parent.mkdir(parents=True)
+        adb.write_text("")
+        adb.chmod(0o755)
+        assert android.adb_bin() == str(adb)
 
 
 def test_adb_bin_uses_sdk_root(monkeypatch, tmp_path):
@@ -369,8 +380,8 @@ def test_ev_raises_on_a_cdp_protocol_error(monkeypatch):
         "id": 1,
         "error": {"code": -32000, "message": "Execution context was destroyed."},
     }
-    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
-    monkeypatch.setattr(android, "_cdp_connect", lambda _url: _FakeSocket([error]))
+    monkeypatch.setattr(android, "discover_page_ws", lambda *_args: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda *_args: _FakeSocket([error]))
     with pytest.raises(RuntimeError, match="Execution context was destroyed"):
         asyncio.run(android.ev(9333, "1"))
 
@@ -433,8 +444,8 @@ def test_adb_shell_quotes_paths_with_spaces():
 def test_buffered_events_cannot_starve_eval_timeout(monkeypatch):
     # A websocket with queued frames can complete recv() without yielding.
     socket = _FakeSocket([{"method": "event"}] * 5 + [{"id": 1, "result": {}}])
-    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
-    monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
+    monkeypatch.setattr(android, "discover_page_ws", lambda *_args: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda *_args: socket)
     with pytest.raises(TimeoutError):
         asyncio.run(android.ev(9333, "pending()", eval_timeout=0))
 
@@ -454,8 +465,8 @@ def test_logs_json_streams_only_matching_logcat_records(monkeypatch, tmp_path, c
 def test_eval_timeout_reports_one_cli_error(monkeypatch, tmp_path, capsys):
     FakeAdb(tmp_path, monkeypatch)
     socket = _FakeSocket([{"method": "event"}, {"id": 1, "result": {}}])
-    monkeypatch.setattr(android, "discover_page_ws", lambda _port: ("ws://x", ""))
-    monkeypatch.setattr(android, "_cdp_connect", lambda _url: socket)
+    monkeypatch.setattr(android, "discover_page_ws", lambda *_args: ("ws://x", ""))
+    monkeypatch.setattr(android, "_cdp_connect", lambda *_args: socket)
     try:
         result = main(["android", "eval", "--timeout", "0", "pending()"])
     except TimeoutError:

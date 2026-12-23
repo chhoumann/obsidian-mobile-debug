@@ -24,17 +24,22 @@ from . import __version__
 DEFAULT_BUNDLE = "md.obsidian"
 
 
-def _common_parent() -> argparse.ArgumentParser:
+def _json_parent() -> argparse.ArgumentParser:
     parent = argparse.ArgumentParser(add_help=False)
-    parent.add_argument(
-        "--bundle",
-        default=DEFAULT_BUNDLE,
-        help=f"app bundle id / android package (default: {DEFAULT_BUNDLE})",
-    )
     parent.add_argument(
         "--json",
         action="store_true",
         help="emit machine-readable JSON where the command supports both forms",
+    )
+    return parent
+
+
+def _common_parent() -> argparse.ArgumentParser:
+    parent = argparse.ArgumentParser(add_help=False, parents=[_json_parent()])
+    parent.add_argument(
+        "--bundle",
+        default=DEFAULT_BUNDLE,
+        help=f"app bundle id / android package (default: {DEFAULT_BUNDLE})",
     )
     return parent
 
@@ -60,6 +65,18 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--timeout", type=float, default=120.0, help="evaluation timeout in seconds"
+    )
+
+
+def _add_emulator_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--sdk",
+        help="Android SDK to use (default: $ANDROID_HOME, $ANDROID_SDK_ROOT, "
+        "then the standard locations)",
+    )
+    parser.add_argument(
+        "--apk",
+        help="local Obsidian APK (default: the latest official release, cached)",
     )
 
 
@@ -306,7 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = android_sub.add_parser(
         "setup",
         parents=[common],
-        help="install and boot a verified Android emulator + Obsidian runtime",
+        help="install and boot an emulator with Obsidian that keeps running",
     )
     p.add_argument(
         "--api",
@@ -345,9 +362,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="emulator graphics backend (default: software without acceleration, auto otherwise)",
     )
     p.add_argument(
+        "--sdk",
         "--sdk-root",
+        dest="sdk_root",
+        metavar="SDK",
         default=os.environ.get("ANDROID_SDK_ROOT"),
         help="Android SDK root (default: isolated OMD cache)",
+    )
+    p.add_argument(
+        "--sdk-only",
+        action="store_true",
+        help="install the SDK packages and stop, without booting anything",
     )
     p.add_argument(
         "--android-home",
@@ -479,12 +504,71 @@ def build_parser() -> argparse.ArgumentParser:
         "verify",
         parents=[common, android_common],
         help="run the full plugin verification loop in a scratch vault",
+        description="""Test a plugin build in a scratch vault, on the connected device or,
+with --ephemeral, on a throwaway emulator.""",
+        epilog="""examples:
+  omd android verify --plugin my-plugin --repo .
+  omd android verify --ephemeral --plugin my-plugin --repo .
+  omd android verify --ephemeral --plugin my-plugin --repo . \\
+      --data seed.json --probe ./probes/works.js --screenshot-dir shots""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="boot a new Android 14 emulator with the official Obsidian app for this "
+        "run, then erase it; attached devices are never touched",
+    )
+    _add_emulator_args(p)
+    p.add_argument(
+        "--screenshot-dir",
+        metavar="DIR",
+        help="save a PNG at the start, once the plugin loads, and after each probe",
     )
     _add_verify_args(p)
     p.add_argument(
         "--vault-root",
         default=ANDROID_DEFAULT_ROOT,
         help=f"on-device parent dir for the scratch vault (default: {ANDROID_DEFAULT_ROOT})",
+    )
+
+    p = android_sub.add_parser(
+        "screenshot",
+        parents=[common, _device_parent("adb serial")],
+        help="save the screen as a PNG while it shows only Obsidian",
+        description="Save the screen as a PNG once Obsidian is the only app on it and "
+        "has drawn something. Android captures the whole display, so the status bar, "
+        "keyboard and notifications are in the picture too.",
+    )
+    p.add_argument("file", help="PNG file to write")
+
+    p = android_sub.add_parser(
+        "doctor",
+        parents=[_json_parent()],
+        help="check this machine can run a throwaway emulator",
+        description="Check everything `verify --ephemeral` and `emulator` need, and "
+        "print the command that fixes each problem. Exits 2 when something is missing.",
+    )
+    _add_emulator_args(p)
+
+    p = android_sub.add_parser(
+        "emulator",
+        help="run a command or a shell on a throwaway emulator",
+        description="""Boot a new Android 14 emulator with the official Obsidian app, run one
+command with adb and omd pointed at it, then erase it. Without a command,
+opens your shell. Exits with the command's exit code.""",
+        epilog="""examples:
+  omd android emulator
+  omd android emulator -- omd android diagnose
+  omd android emulator -- npm run test:android""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_emulator_args(p)
+    p.add_argument(
+        "run",
+        nargs=argparse.REMAINDER,
+        metavar="-- command",
+        help="command to run (default: $SHELL)",
     )
 
     p = android_sub.add_parser(

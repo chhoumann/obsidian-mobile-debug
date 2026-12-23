@@ -9,8 +9,7 @@ one CDP forward on Android), so log capture and probe execution never contend.
 Flow:
 
 1. diagnose the runtime and record the original vault identity;
-2. provision a namespaced scratch vault (plugin artifacts hash-verified on
-   iOS);
+2. provision a namespaced scratch vault (plugin artifacts hash-verified);
 3. switch Obsidian into the scratch vault and wait for the reload;
 4. enable the plugin and assert it is enabled + instantiated;
 5. run each probe while capturing its console output;
@@ -32,6 +31,8 @@ import argparse
 import contextlib
 import json
 import time
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from websockets.exceptions import WebSocketException
@@ -66,7 +67,8 @@ def probe_passed(value: Any) -> bool:
 
 
 def summarize_assertions(summary: dict[str, Any], failures: list[str]) -> None:
-    summary["assertions"] = {"passed": not failures, "failures": failures}
+    passed = not failures and "error" not in summary
+    summary["assertions"] = {"passed": passed, "failures": failures}
 
 
 @contextlib.contextmanager
@@ -74,8 +76,12 @@ def verification_report(summary: dict[str, Any], failures: list[str]):
     """Emit the completed phases even when restore or cleanup loses the transport."""
     try:
         yield
-    except Exception:
-        summary["error"] = "transport or tool failure - see stderr"
+    except BaseException as exc:
+        summary["error"] = (
+            "transport or tool failure - see stderr"
+            if isinstance(exc, Exception)
+            else "interrupted"
+        )
         raise
     finally:
         summarize_assertions(summary, failures)
@@ -86,7 +92,22 @@ class _AbortAssertions(Exception):
     """Stop the verification early on a failed assertion (not a tool error)."""
 
 
-async def run_verify(device: Device, args: argparse.Namespace) -> int:
+# Saves the screen under a label and describes the file it wrote.
+Screenshot = Callable[[str], dict[str, Any]]
+
+
+async def run_verify(
+    device: Device,
+    args: argparse.Namespace,
+    *,
+    screenshot: Screenshot | None = None,
+    evidence: dict[str, Any] | None = None,
+) -> int:
+    """Run the loop and print its report.
+
+    ``evidence`` is what the report says about the device until it connects, so
+    a run that never gets that far still explains itself.
+    """
     probes = resolve_probes(args)
     files = resolve_plugin_files(args)
     data_seed = await prov.read_data_seed(args.data)
@@ -109,18 +130,26 @@ async def run_verify(device: Device, args: argparse.Namespace) -> int:
             "path": device.vault_dir(vault_name),
         },
     }
+    if evidence is not None:
+        summary["device"] = evidence
     failures: list[str] = []
+
+    def capture(label: str) -> None:
+        if screenshot:
+            summary.setdefault("screenshots", []).append(screenshot(label))
+
     switched = False
     original: dict[str, Any] | None = None
 
     with verification_report(summary, failures):
-        async with device.connect() as evidence:
-            summary["device"] = evidence
+        async with device.connect() as connected:
+            summary["device"] = connected
             try:
                 # 1. diagnose + derive the scratch vault's openable path up front,
                 # so an iCloud/external original vault fails BEFORE any mutation.
                 original, runtime = await in_vault(device, _diagnose(args.plugin))
                 summary["diagnose"] = {"originalVault": original, "runtime": runtime}
+                capture("start")
                 if args.cleanup and device.vault_may_be_open(original, vault_name):
                     raise OmdError(
                         f"Refusing --cleanup: Obsidian is already in the scratch vault "
@@ -155,7 +184,7 @@ async def run_verify(device: Device, args: argparse.Namespace) -> int:
                 summary.update(
                     await in_vault(
                         device,
-                        _runtime_phase(args, probes),
+                        _runtime_phase(args, probes, capture),
                         expected=vault_name,
                         console=True,
                     )
@@ -202,11 +231,16 @@ def _diagnose(plugin: str):
     return body
 
 
-def _runtime_phase(args: argparse.Namespace, probes: list[tuple[str, str]]):
+def _runtime_phase(
+    args: argparse.Namespace,
+    probes: list[tuple[str, str]],
+    capture: Callable[[str], None],
+):
     async def body(page: Page, identity: dict[str, Any]) -> dict[str, Any]:
         phase: dict[str, Any] = {"vaultIdentity": identity}
         phase["enable"] = await reload_plugin(page, args.plugin)
         phase["runtime"] = await read_runtime_state(page, args.plugin)
+        capture("plugin-loaded")
 
         probe_reports: list[dict[str, Any]] = []
         for ref, source in probes:
@@ -227,6 +261,7 @@ def _runtime_phase(args: argparse.Namespace, probes: list[tuple[str, str]]):
             report["durationMs"] = round((time.monotonic() - started) * 1000)
             report["console"] = console
             probe_reports.append(report)
+            capture(f"probe-{Path(ref).stem}")
         phase["probes"] = probe_reports
 
         if args.logs_seconds:

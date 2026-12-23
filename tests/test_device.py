@@ -1,6 +1,9 @@
 """The shared logic over ``Device``: waiting out reloads and enabling plugins."""
 
 import asyncio
+import json
+import shutil
+import subprocess
 
 import pytest
 from fake_phone import SCRATCH, FakeAndroid, FakePage, FakePhone
@@ -93,3 +96,32 @@ def test_wedged_adb_fails_instead_of_hanging(monkeypatch, tmp_path):
     monkeypatch.setenv("ADB", str(adb))
     with pytest.raises(DeviceError, match="did not finish within 0s"):
         android.run_adb(["devices"], timeout=0.2)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="runs the page JavaScript in Node")
+@pytest.mark.parametrize(
+    ("page", "settled"),
+    [
+        ("{app: undefined, screen: null}", False),
+        ("{app: undefined, screen: {}}", True),
+        ("{app: {vault}, screen: null}", False),
+        ("{app: {vault, workspace: {layoutReady: false}}, screen: null}", False),
+        ("{app: {vault, workspace: {layoutReady: true}}, screen: null}", True),
+    ],
+    ids=["starting", "onboarding", "no-workspace", "loading-workspace", "ready"],
+)
+def test_a_vault_is_settled_only_once_its_workspace_and_plugins_loaded(page, settled):
+    script = f"""
+        const vault = {{getName: () => "scratch"}};
+        const page = {page};
+        globalThis.window = {{app: page.app}};
+        globalThis.document = {{querySelector: () => page.screen}};
+        globalThis.localStorage = {{getItem: () => null}};
+        console.log(JSON.stringify({device.VAULT_STATE_JS}));
+    """
+    output = subprocess.run(
+        ["node", "-e", script], check=True, capture_output=True, text=True
+    ).stdout
+    assert json.loads(output)["settled"] is settled, (
+        "omd would act on a vault whose workspace is still loading"
+    )

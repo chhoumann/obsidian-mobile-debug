@@ -24,10 +24,10 @@ import json
 import posixpath
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import NoReturn
 
 from .errors import OmdError
+from .paths import user_path
 
 # Write guards accept these words. Whole-vault deletion is stricter.
 SAFE_VAULT_TOKENS = ("test", "scratch", "debug", "sandbox")
@@ -40,7 +40,10 @@ DEFAULT_VAULT = "omd-scratch"
 async def read_data_seed(path: str | None) -> bytes | None:
     if not path:
         return None
-    return await asyncio.to_thread(lambda: Path(path).expanduser().read_bytes())
+    try:
+        return await asyncio.to_thread(user_path(path).read_bytes)
+    except OSError as exc:
+        raise OmdError(f"Cannot read --data {path}: {exc.strerror}.") from exc
 
 
 def sanitize_vault_segment(value: str) -> str:
