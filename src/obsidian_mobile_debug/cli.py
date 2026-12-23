@@ -18,10 +18,15 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 
 from . import __version__
 
 DEFAULT_BUNDLE = "md.obsidian"
+
+
+def _path(value: str) -> Path:
+    return Path(value).expanduser()
 
 
 def _common_parent() -> argparse.ArgumentParser:
@@ -60,6 +65,18 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--timeout", type=float, default=120.0, help="evaluation timeout in seconds"
+    )
+
+
+def _add_emulator_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--sdk",
+        help="Android SDK to use (default: $ANDROID_HOME, $ANDROID_SDK_ROOT, "
+        "then the standard locations)",
+    )
+    parser.add_argument(
+        "--apk",
+        help="local Obsidian APK (default: the latest official release, cached)",
     )
 
 
@@ -306,7 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = android_sub.add_parser(
         "setup",
         parents=[common],
-        help="install and boot a verified Android emulator + Obsidian runtime",
+        help="install and boot an emulator with Obsidian that keeps running",
     )
     p.add_argument(
         "--api",
@@ -345,9 +362,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="emulator graphics backend (default: software without acceleration, auto otherwise)",
     )
     p.add_argument(
+        "--sdk",
         "--sdk-root",
+        dest="sdk_root",
+        metavar="SDK",
         default=os.environ.get("ANDROID_SDK_ROOT"),
         help="Android SDK root (default: isolated OMD cache)",
+    )
+    p.add_argument(
+        "--sdk-only",
+        action="store_true",
+        help="install the SDK packages and stop, without booting anything",
     )
     p.add_argument(
         "--android-home",
@@ -479,12 +504,71 @@ def build_parser() -> argparse.ArgumentParser:
         "verify",
         parents=[common, android_common],
         help="run the full plugin verification loop in a scratch vault",
+        description="Test a plugin build in a scratch vault, on the connected device "
+        "or (--ephemeral) on a throwaway emulator.",
+        epilog="""examples:
+  omd android verify --plugin my-plugin --repo .
+  omd android verify --ephemeral --plugin my-plugin --repo .
+  omd android verify --ephemeral --plugin my-plugin --repo . \\
+      --data seed.json --probe ./probes/works.js --screenshot-dir shots""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="boot a new Android 14 emulator with the official Obsidian app for this "
+        "run, then erase it; attached devices are never touched",
+    )
+    _add_emulator_args(p)
+    p.add_argument(
+        "--screenshot-dir",
+        type=_path,
+        help="save a PNG at the start, once the plugin loads, and after each probe",
     )
     _add_verify_args(p)
     p.add_argument(
         "--vault-root",
         default=ANDROID_DEFAULT_ROOT,
         help=f"on-device parent dir for the scratch vault (default: {ANDROID_DEFAULT_ROOT})",
+    )
+
+    p = android_sub.add_parser(
+        "screenshot",
+        parents=[common, android_common],
+        help="save what Obsidian shows as a PNG",
+        description="Save what Obsidian shows as a PNG. Waits until Obsidian is on "
+        "screen and has drawn something.",
+    )
+    p.add_argument("file", type=_path, help="PNG file to write")
+
+    p = android_sub.add_parser(
+        "doctor",
+        parents=[common],
+        help="check this machine can run a throwaway emulator",
+        description="Check everything `verify --ephemeral` and `emulator` need, and "
+        "print the command that fixes each problem. Exits 2 when something is missing.",
+    )
+    _add_emulator_args(p)
+
+    p = android_sub.add_parser(
+        "emulator",
+        parents=[common],
+        help="run a command or a shell on a throwaway emulator",
+        description="Boot a new Android 14 emulator with the official Obsidian app, run "
+        "one command with adb and omd pointed at it, then erase it. Without a command, "
+        "opens your shell. Exits with the command's exit code.",
+        epilog="""examples:
+  omd android emulator
+  omd android emulator -- omd android diagnose
+  omd android emulator -- npm run test:android""",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _add_emulator_args(p)
+    p.add_argument(
+        "run",
+        nargs=argparse.REMAINDER,
+        metavar="-- command",
+        help="command to run (default: $SHELL)",
     )
 
     p = android_sub.add_parser(

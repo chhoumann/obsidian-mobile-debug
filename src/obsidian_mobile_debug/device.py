@@ -54,10 +54,12 @@ NO_VAULT_MESSAGE = (
 
 # Obsidian defines the `app` global only once a vault is open. Without it the
 # page is either still starting or has settled on onboarding / the vault
-# chooser, which are the only states that prove no vault is open.
+# chooser, which are the only states that prove no vault is open. With it,
+# Obsidian still loads the enabled plugins and then the workspace; toggling a
+# plugin before layoutReady races that startup pass and can leave it unloaded.
 VAULT_STATE_JS = f"""(() => {{
     const path = localStorage.getItem({json.dumps(prov.SELECTED_VAULT_KEY)});
-    if (window.app) return {{settled: true, name: window.app.vault?.getName?.() ?? null, path}};
+    if (window.app) return {{settled: Boolean(window.app.workspace?.layoutReady), name: window.app.vault?.getName?.() ?? null, path}};
     const screen = document.querySelector(".mobile-onboarding-screen, .mobile-vault-chooser-screen");
     return {{settled: Boolean(screen), name: null, path}};
 }})()"""

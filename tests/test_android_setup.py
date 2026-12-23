@@ -96,6 +96,7 @@ def test_config_from_args_normalizes_signer(tmp_path):
         console_port=5554,
         reset=False,
         timeout_multiplier=50,
+        sdk_only=False,
         signer_sha256="BD:3B:D5:2F:44:27:B5:AB:7F:80:59:D0:71:A3:5E:3D:E9:43:C6:46:54:6D:32:31:3D:A5:F1:CA:C2:54:B7:E4",
     )
     result = android_setup.config_from_args(args)
@@ -370,7 +371,7 @@ def test_setup_from_args_handles_interrupt_without_traceback(monkeypatch, capsys
         lambda _config: (_ for _ in ()).throw(KeyboardInterrupt),
     )
 
-    assert android_setup.setup_from_args(object()) == 130
+    assert android_setup.setup_from_args(argparse.Namespace(sdk_only=False)) == 130
     assert "cleanup completed" in capsys.readouterr().err
 
 

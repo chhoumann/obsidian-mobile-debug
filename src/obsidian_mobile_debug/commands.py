@@ -122,7 +122,7 @@ async def cmd_provision(device: Device, args: argparse.Namespace) -> int:
 
 
 def artifacts_verified(provisioned: dict[str, Any]) -> bool:
-    """False when a transport that byte-verifies pushes (iOS AFC) saw a mismatch."""
+    """False when a plugin file differs on the device from the one pushed."""
     pushed = (provisioned.get("plugin") or {}).get("pushed")
     return pushed is None or all(entry.get("ok") for entry in pushed.values())
 

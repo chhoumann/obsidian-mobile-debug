@@ -15,10 +15,12 @@ run for real against the phone.
 """
 
 import contextlib
+import hashlib
 import json
 import re
 import shlex
 import subprocess
+from pathlib import Path
 
 from obsidian_mobile_debug import android, device, ios
 from obsidian_mobile_debug import provision as prov
@@ -221,7 +223,10 @@ class FakeAndroid(android.AndroidDevice):
             case ["push", local, remote]:
                 self.pushes.append((local, remote))
                 phone.add(remote)
-                phone.files[remote] = b""
+                phone.files[remote] = Path(local).read_bytes()
+            case ["shell", "sha256sum", _]:
+                digest = hashlib.sha256(phone.files[path]).hexdigest()
+                out = f"{digest}  {path}"
             case ["shell", "ls", "-d", _]:
                 out = path if phone.exists(path) else ""
             case ["shell", "rm", "-rf", _]:
