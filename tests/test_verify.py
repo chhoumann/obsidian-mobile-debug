@@ -480,12 +480,12 @@ def test_unrelated_events_do_not_extend_eval_deadline():
 
     def frames():
         for _ in range(6):
-            time.sleep(0.03)
+            time.sleep(0.3)
             yield {"method": "Runtime.consoleAPICalled"}
         yield {"id": 1, "result": {"result": {"value": "too late"}}}
 
     with _cdp_page(frames()) as port, pytest.raises(TimeoutError):
-        asyncio.run(android.ev(port, "slow()", eval_timeout=0.1))
+        asyncio.run(android.ev(port, "slow()", eval_timeout=1))
 
 
 def test_android_no_switch_keeps_preexisting_scratch(build):

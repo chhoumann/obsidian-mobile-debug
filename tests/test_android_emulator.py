@@ -139,6 +139,27 @@ def test_a_failed_run_keeps_androids_log(sdk, tmp_path):
     assert_nothing_left(sdk, tmp_path)
 
 
+def test_a_closed_terminal_does_not_stop_the_teardown(sdk, tmp_path, monkeypatch):
+    class ClosedTerminal:
+        def write(self, _text):
+            raise OSError("Input/output error")
+
+        flush = write
+
+    with (
+        contextlib.suppress(OSError),
+        android_emulator.throwaway_emulator(
+            sdk=str(sdk.root),
+            apk=str(sdk.apk),
+            bundle="md.obsidian",
+            report={},
+            progress=android_emulator.Progress(quiet=False),
+        ),
+    ):
+        monkeypatch.setattr(sys, "stderr", ClosedTerminal())
+    assert_nothing_left(sdk, tmp_path)
+
+
 def test_a_signal_never_interrupts_starting_or_stopping():
     signals = android_emulator.Signals()
     signals.receive(signal.SIGTERM, None)  # not armed: recorded, not raised

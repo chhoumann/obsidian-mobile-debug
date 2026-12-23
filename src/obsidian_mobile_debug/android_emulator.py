@@ -68,8 +68,11 @@ class Progress:
         self.started = time.monotonic()
 
     def __call__(self, message: str) -> None:
-        if not self.quiet:
-            elapsed = time.monotonic() - self.started
+        if self.quiet:
+            return
+        elapsed = time.monotonic() - self.started
+        # Writing fails once the terminal is closed; the teardown must go on.
+        with contextlib.suppress(OSError):
             print(f"[{elapsed:5.1f}s] {message}", file=sys.stderr, flush=True)
 
 
