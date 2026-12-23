@@ -135,7 +135,7 @@ def test_a_page_that_stays_blank_is_an_error(monkeypatch, tmp_path):
 def test_another_app_on_screen_is_never_captured(monkeypatch, tmp_path):
     monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
     with pytest.raises(DeviceError, match=r"com\.bank.*\n.*open Obsidian"):
-        Screen(shown=[OTHER_APP]).screenshot(tmp_path / "shot.png")
+        Screen(shown=[OTHER_APP], disposable=False).screenshot(tmp_path / "shot.png")
     assert not (tmp_path / "shot.png").exists()
 
 
@@ -175,7 +175,7 @@ def test_a_personal_device_is_never_tapped(monkeypatch, tmp_path):
     with pytest.raises(DeviceError) as excinfo:
         screen.screenshot(tmp_path / "shot.png")
     assert screen.taps == [], "omd tapped on a device it does not own"
-    assert "tap Wait on the device" in str(excinfo.value)
+    assert "answer it on the device" in str(excinfo.value)
 
 
 def test_only_the_throwaway_emulators_own_commands_may_tap(monkeypatch, tmp_path):
@@ -215,6 +215,39 @@ def test_a_stalled_system_ui_is_told_to_wait(tmp_path):
     screen = Screen(shown=[STALLED, STALLED, STALLED, OBSIDIAN])
     screen.screenshot(tmp_path / "shot.png")
     assert screen.taps == [["500", "1150"]], "omd did not tap the Wait button"
+
+
+@pytest.mark.parametrize(
+    ("dialog", "button"),
+    [
+        # Both seen on a machine that was swapping.
+        ("Application Error: com.google.android.bluetooth", ["500", "1050"]),
+        ("Application Not Responding: system", ["500", "1150"]),
+    ],
+)
+def test_a_dialog_about_another_app_is_closed(tmp_path, dialog, button):
+    blocked = focused(dialog) + window("md.obsidian")
+    screen = Screen(shown=[blocked, blocked, blocked, OBSIDIAN])
+    screen.screenshot(tmp_path / "shot.png")
+    assert screen.taps == [button], "omd waited in front of a dialog it could close"
+
+
+@pytest.mark.parametrize("kind", ["Error", "Not Responding"])
+def test_a_dialog_about_obsidian_is_a_finding(monkeypatch, tmp_path, kind):
+    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    title = f"Application {kind}: md.obsidian"
+    screen = Screen(shown=[focused(title) + window("md.obsidian")])
+    with pytest.raises(DeviceError, match=title):
+        screen.screenshot(tmp_path / "shot.png")
+    assert screen.taps == [], "omd hid that Obsidian crashed or hung"
+
+
+def test_advice_for_a_throwaway_emulator_fits_one(monkeypatch, tmp_path):
+    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    with pytest.raises(DeviceError) as excinfo:
+        Screen(shown=[OTHER_APP]).screenshot(tmp_path / "shot.png")
+    assert "Unlock the device" not in str(excinfo.value)
+    assert "less busy" in str(excinfo.value)
 
 
 def test_a_dialog_opening_during_the_capture_is_not_saved(tmp_path):

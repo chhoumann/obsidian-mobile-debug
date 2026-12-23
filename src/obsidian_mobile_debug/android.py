@@ -82,8 +82,8 @@ DEVICE_HINT = (
 )
 
 
-# How Android titles the "isn't responding" dialog for its own System UI.
-SYSTEM_UI_STALLED = "Application Not Responding: com.android.systemui"
+# How Android titles its dialogs about an app that hangs or has crashed.
+APP_DIALOG = re.compile(r"Application (Not Responding|Error): ([^\s}]+)")
 # Everything on screen: a count of layouts, the focus, then the display and owner
 # of each app window.
 SHOWN_COMMAND = (
@@ -786,22 +786,29 @@ class AndroidDevice:
     def _shown(self) -> Shown:
         return parse_shown(self.adb_out(["shell", SHOWN_COMMAND], check=False))
 
-    def _dismiss_system_ui_stall(self) -> None:
-        """Tap Wait on Android's own "System UI isn't responding" dialog.
+    def _dialog_about_another_app(self, focus: str) -> re.Match[str] | None:
+        """Android's crash or hang dialog, unless it is about Obsidian: a finding."""
+        dialog = APP_DIALOG.search(focus)
+        about = dialog[2].split(":")[0] if dialog else self.bundle
+        return dialog if about != self.bundle else None
 
-        A busy machine can stall System UI for a moment after a cold boot. Only
-        for a disposable device: omd never taps on a person's own. Obsidian's
-        own dialog is left alone, since that one is a finding.
+    def _close_dialog(self, dialog: re.Match[str]) -> None:
+        """Tap Wait for an app that hangs, or Close app for one that crashed.
+
+        A busy machine can make Android's own apps do either after a cold boot.
+        Only for a disposable device: omd never taps on a person's own.
         """
         layout = self.adb_out(
             ["exec-out", "uiautomator", "dump", "/dev/tty"], check=False
         )
+        name = "aerr_wait" if dialog[1] == "Not Responding" else "aerr_close"
         button = re.search(
-            r'resource-id="android:id/aerr_wait"[^>]*bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
+            rf'resource-id="android:id/{name}"[^>]*'
+            r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"',
             layout,
         )
         # The dialog can close by itself; never tap whatever is behind it.
-        if button and SYSTEM_UI_STALLED in self._shown().focus:
+        if button and dialog[0] in self._shown().focus:
             left, top, right, bottom = map(int, button.groups())
             x, y = (left + right) // 2, (top + bottom) // 2
             self.run_adb(["shell", "input", "tap", str(x), str(y)])
@@ -812,11 +819,11 @@ class AndroidDevice:
         The focus alone is not enough: it moves to Obsidian when a switch starts,
         while the app before it is still sliding away.
         """
-        if SYSTEM_UI_STALLED in shown.focus:
+        if dialog := self._dialog_about_another_app(shown.focus):
             if self.disposable:
-                self._dismiss_system_ui_stall()
+                self._close_dialog(dialog)
                 return shown.focus
-            return 'a "System UI isn\'t responding" dialog (tap Wait on the device)'
+            return f'the dialog "{dialog[0]}" (answer it on the device)'
         windows = shown.focus.splitlines()
         if not windows or any(f" {self.bundle}/" not in line for line in windows):
             return shown.focus or "no focused window"
@@ -860,8 +867,13 @@ class AndroidDevice:
                 raise DeviceError(
                     f"Obsidian was not alone on screen on {self.serial} within "
                     f"{SCREEN_TIMEOUT:.0f}s; the screen has {result}.\n"
-                    "Unlock the device and open Obsidian, then retry:\n"
-                    f"  adb -s {self.serial} shell am start -n {self.bundle}/.MainActivity"
+                    + (
+                        "The machine may be overloaded; retry when it is less busy."
+                        if self.disposable
+                        else "Unlock the device and open Obsidian, then retry:\n"
+                        f"  adb -s {self.serial} shell am start "
+                        f"-n {self.bundle}/.MainActivity"
+                    )
                 )
             time.sleep(0.5)
         return result

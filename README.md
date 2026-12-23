@@ -347,7 +347,7 @@ The vault on your phone holds your notes, so `omd` refuses risky writes unless y
 
 - `deploy`, `reload`, `provision` and `verify` write only to vaults with `test`, `scratch`, `debug` or `sandbox` as a word in the name. `--test-vault <name>` allows one more name, and `--confirm-real-vault` allows any.
 - `eval`, `command` and `restore` have no such check. `eval` and `command` act on whichever vault is open.
-- `omd` never taps on your own device. Only on a throwaway emulator does it close Android's "System UI isn't responding" dialog.
+- `omd` never taps on your own device. Only on a throwaway emulator does it close Android's dialogs about other apps that hang or crash.
 - `deploy` also stops if the vault open in Obsidian is not the one it would write to.
 - On iOS, `deploy` first backs up the plugin's folder to `~/.obsidian-mobile-debug/backups/` (or `OMD_BACKUP_DIR`). Android has no backups, so use a scratch vault there.
 - `provision --remove` and `verify --cleanup` delete a whole vault, including anything you added to it. They accept only `omd-scratch` and names ending in `-omd-scratch`, and no flag overrides that.
