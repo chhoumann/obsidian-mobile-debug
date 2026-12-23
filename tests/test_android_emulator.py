@@ -174,6 +174,18 @@ def test_a_closed_terminal_does_not_stop_the_teardown(sdk, tmp_path, monkeypatch
     assert_nothing_left(sdk, tmp_path)
 
 
+def test_a_device_adb_lost_during_a_slow_boot_is_announced_again(
+    sdk, obsidian, monkeypatch
+):
+    monkeypatch.setattr(android_emulator, "BOOT_TIMEOUT", 5.0)
+    (sdk.state / "transport-lost").touch()
+    assert run_in_emulator(sdk, "true") == 0, "adb never got the emulator back"
+    emulator = sdk.started("emulator")["args"]
+    adb_port = int(emulator[emulator.index("-port") + 1]) + 1
+    announced = (sdk.state / "announced").read_text()
+    assert announced.startswith(f"0012host:emulator:{adb_port}")
+
+
 def test_a_signal_never_interrupts_starting_or_stopping():
     signals = android_emulator.Signals()
     signals.receive(signal.SIGTERM, None)  # not armed: recorded, not raised

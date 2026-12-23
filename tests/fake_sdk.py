@@ -23,7 +23,8 @@ def listen(*ports):
 
 def accept(sock):
     while True:
-        sock.accept()[0].close()
+        with sock.accept()[0] as client, open(state / "announced", "ab") as log:
+            log.write(client.recv(100))
 """
 
 HEADER = """#!{python}
@@ -56,6 +57,10 @@ def server_file():
 
 def device(command):
     match command:
+        case ["get-state"] if (state / "transport-lost").exists() and not (
+            (state / "announced").exists() and (state / "announced").read_bytes()
+        ):
+            return "error: device not found"
         case ["get-state"]:
             return "offline" if (state / "emulator-dies").exists() else "device"
         case ["shell", "getprop", "sys.boot_completed"]:

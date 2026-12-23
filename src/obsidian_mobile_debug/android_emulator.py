@@ -214,8 +214,27 @@ def _log_tail(path: Path) -> str:
     return "\n".join(path.read_text(errors="replace").splitlines()[-15:])
 
 
+def _announce(server_port: int, console_port: int) -> None:
+    """Tell the private adb server about the emulator, as the emulator itself does.
+
+    The emulator does so once, when it starts. If the server gives up on a slow
+    boot, nothing else would bring the device back, since this server does not
+    scan for emulators. Announcing a device it already has changes nothing.
+    """
+    message = f"host:emulator:{console_port + 1}"
+    with (
+        contextlib.suppress(OSError),
+        socket.create_connection(("127.0.0.1", server_port), timeout=5) as server,
+    ):
+        server.sendall(f"{len(message):04x}{message}".encode())
+
+
 def _wait_for_boot(
-    config: SetupConfig, adb: Path, process: subprocess.Popen[bytes], log: Path
+    config: SetupConfig,
+    adb: Path,
+    process: subprocess.Popen[bytes],
+    log: Path,
+    server_port: int,
 ) -> dict[str, str]:
     deadline = time.monotonic() + BOOT_TIMEOUT
     while True:
@@ -228,10 +247,13 @@ def _wait_for_boot(
         state = boot_state(config, adb, "on")
         if state["ready"] == "true":
             return state
+        if state["adb"] != "device":
+            _announce(server_port, config.console_port)
         if time.monotonic() > deadline:
             raise SetupError(
                 f"Android did not finish booting within {BOOT_TIMEOUT:.0f}s "
-                f"(last state: {state}).\n{_log_tail(log)}\n"
+                f"(adb: {state['adb'] or 'no answer'}, "
+                f"boot completed: {state['bootCompleted'] or 'no'}).\n"
                 "The machine may be overloaded; retry when it is less busy."
             )
         time.sleep(2)
@@ -375,7 +397,7 @@ def throwaway_emulator(
                 }
                 process = _start(config, tools, log, config.env | private)
                 with signals.armed():
-                    state = _wait_for_boot(config, tools.adb, process, log)
+                    state = _wait_for_boot(config, tools.adb, process, log, server_port)
                     report["bootSeconds"] = round(time.monotonic() - booting, 1)
                     report["selinux"] = state["selinux"]
                     _open_obsidian(config, tools.adb, apk_path, report, progress)
