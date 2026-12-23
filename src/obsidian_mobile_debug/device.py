@@ -261,23 +261,23 @@ async def in_vault(
     The caller must hold ``device.connect()``.
     """
     deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
-    attempts: list[str] = []
+    last_attempt = ""
     while True:
         matched = False
         try:
             async with device.page(console=console) as page:
                 identity = await read_vault_state(device, page)
                 if identity is None:
-                    attempts.append("Obsidian is starting")
+                    last_attempt = "Obsidian is starting"
                 elif expected is ANY_VAULT or identity["vaultName"] == expected:
                     matched = True
                     return await body(page, identity)
                 else:
-                    attempts.append(f"open vault is {identity['vaultName']!r}")
+                    last_attempt = f"open vault is {identity['vaultName']!r}"
         except TRANSIENT_ERRORS as exc:
             if matched:
                 raise
-            attempts.append(str(exc).split("\n")[0] or type(exc).__name__)
+            last_attempt = str(exc) or type(exc).__name__
         if time.monotonic() > deadline:
             if expected is ANY_VAULT:
                 target = "Obsidian did not finish starting"
@@ -287,7 +287,7 @@ async def in_vault(
                 target = f"Vault {expected!r} did not open"
             raise DeviceError(
                 f"{target} within {VAULT_SWITCH_TIMEOUT:.0f}s.\n"
-                f"Attempts: {attempts[-5:]}\n"
+                f"Last attempt: {last_attempt}\n"
                 "The app may be showing onboarding or the vault chooser - check the device screen."
             )
         await asyncio.sleep(RECONNECT_POLL_SECONDS)

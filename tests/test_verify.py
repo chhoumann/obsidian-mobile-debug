@@ -126,7 +126,13 @@ def _cdp_page(frames):
             return connection.respond(
                 HTTPStatus.OK,
                 json.dumps(
-                    [{"type": "page", "url": "url", "webSocketDebuggerUrl": url}]
+                    [
+                        {
+                            "type": "page",
+                            "url": "http://localhost/",
+                            "webSocketDebuggerUrl": url,
+                        }
+                    ]
                 ),
             )
 

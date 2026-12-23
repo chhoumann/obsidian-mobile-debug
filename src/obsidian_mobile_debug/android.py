@@ -33,6 +33,7 @@ import posixpath
 import shlex
 import subprocess
 import sys
+import urllib.parse
 from typing import Any
 
 from . import provision as prov
@@ -167,14 +168,77 @@ def cdp_targets(port: int) -> list[dict[str, Any]]:
         ) from exc
 
 
+def page_metadata(target: dict[str, Any]) -> dict[str, Any]:
+    """WebView state (attached, empty, visible, size) from a target's description.
+
+    Android's WebView packs it into ``description`` as a JSON string. Anything
+    else there says nothing about the page, so it reads as no metadata.
+    """
+    try:
+        metadata = json.loads(target.get("description") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def is_live_obsidian_page(target: dict[str, Any]) -> bool:
+    """Whether a target is Obsidian's own page, on screen.
+
+    Obsidian serves its app from ``http://localhost/``. Its sidebars can add
+    ``about:blank`` pages, and startup can leave a second localhost page that
+    never attached to a view.
+    """
+    url = urllib.parse.urlsplit(target.get("url") or "")
+    metadata = page_metadata(target)
+    return (
+        target.get("type") == "page"
+        and url.scheme in {"http", "https"}
+        and url.netloc == "localhost"
+        and metadata.get("attached") is not False
+        and metadata.get("empty") is not True
+    )
+
+
+def describe_target(target: dict[str, Any]) -> str:
+    metadata = page_metadata(target)
+    parts = [
+        str(target.get("type")),
+        target.get("url") or "(no url)",
+        repr(target.get("title") or ""),
+    ]
+    if "width" in metadata and "height" in metadata:
+        parts.append(f"{metadata['width']}x{metadata['height']}")
+    parts += [
+        f"{key}={json.dumps(metadata[key])}"
+        for key in ("attached", "empty", "visible")
+        if key in metadata
+    ]
+    return " | ".join(parts)
+
+
+def select_obsidian_page(targets: list[dict[str, Any]]) -> dict[str, Any]:
+    """The one live Obsidian page; none or several is an error, never a guess."""
+    live = [target for target in targets if is_live_obsidian_page(target)]
+    if len(live) == 1:
+        return live[0]
+    if live:
+        problem = f"Found {len(live)} live Obsidian pages, expected one."
+        listed, heading = live, "Candidates"
+        fix = "Force-stop and reopen Obsidian"
+    else:
+        problem = "No live Obsidian page among the app's WebViews."
+        listed, heading = targets, "CDP targets"
+        fix = "Bring Obsidian to the foreground and wait for it to load"
+    listing = "\n".join(f"  {describe_target(target)}" for target in listed)
+    raise DeviceError(
+        f"{problem}\n{heading}:\n{listing or '  (none)'}\n"
+        f"{fix}, then check with `omd android pages`."
+    )
+
+
 def discover_page_ws(port: int) -> tuple[str, str]:
-    targets = cdp_targets(port)
-    pages = [target for target in targets if target.get("type") == "page"]
-    if not pages:
-        raise DeviceError(
-            f"No CDP 'page' target found. Targets: {[t.get('type') for t in targets]}"
-        )
-    return pages[0]["webSocketDebuggerUrl"], pages[0].get("url", "")
+    page = select_obsidian_page(cdp_targets(port))
+    return page["webSocketDebuggerUrl"], page["url"]
 
 
 # ---------- shared CDP eval ----------
@@ -566,11 +630,17 @@ class AndroidDevice:
 async def cmd_pages(device: AndroidDevice, args: argparse.Namespace) -> int:
     async with device.connect() as evidence:
         targets = cdp_targets(evidence["cdpPort"])
+    selected = None
+    try:
+        selected = select_obsidian_page(targets)
+    except DeviceError as exc:
+        # The full listing follows; every other command would stop here.
+        print(str(exc).splitlines()[0], file=sys.stderr)
     if args.json:
-        print_json(targets)
+        print_json([{**target, "selected": target is selected} for target in targets])
     else:
         for target in targets:
-            print(target.get("type"), "|", (target.get("url", "") or "")[:70])
+            print("*" if target is selected else " ", describe_target(target))
     return 0
 
 
@@ -580,7 +650,9 @@ async def cmd_diagnose(device: AndroidDevice, args: argparse.Namespace) -> int:
 
     async with device.connect() as evidence:
         state = await in_vault(device, runtime)
-    print_json({**evidence, "runtime": state})
+        page = select_obsidian_page(cdp_targets(evidence["cdpPort"]))
+    selected = {"url": page["url"], "title": page.get("title"), **page_metadata(page)}
+    print_json({**evidence, "page": selected, "runtime": state})
     if not state.get("vaultOpen"):
         print(NO_VAULT_MESSAGE, file=sys.stderr)
     return 0
