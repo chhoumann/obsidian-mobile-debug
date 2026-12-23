@@ -217,9 +217,9 @@ def _log_tail(path: Path) -> str:
 def _announce(server_port: int, console_port: int) -> None:
     """Tell the private adb server about the emulator, as the emulator itself does.
 
-    The emulator does so once, when it starts. If the server gives up on a slow
-    boot, nothing else would bring the device back, since this server does not
-    scan for emulators. Announcing a device it already has changes nothing.
+    A boot on an overloaded machine can leave the server without the device for
+    good: other adb servers would find it by scanning, but this one must not
+    scan. Announcing a device it already has changes nothing.
     """
     message = f"host:emulator:{console_port + 1}"
     with (
