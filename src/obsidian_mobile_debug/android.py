@@ -567,7 +567,8 @@ class AndroidDevice:
                 return name, int(pid)
         if unix_table:
             raise DeviceError(
-                f"No WebView socket for {self.bundle} (PID {' '.join(pids)})."
+                f"No WebView socket for {self.bundle} (PID {' '.join(pids)}). "
+                "Obsidian may still be opening; retry in a few seconds."
             )
         # /proc/net/unix unreadable: assume the first app pid owns the socket.
         return f"webview_devtools_remote_{pids[0]}", int(pids[0])

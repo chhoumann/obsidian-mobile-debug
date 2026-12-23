@@ -66,6 +66,8 @@ omd android emulator -- npm run test:android
 
 Without a command, `omd android emulator` opens your shell so you can try things by hand. The emulator is erased when you exit the shell.
 
+If a run fails, `omd` keeps Android's log and prints where it is.
+
 ## Start with an AI coding agent
 
 Open your plugin's repository in Claude Code, Codex or Cursor, connect your phone, and paste this:
