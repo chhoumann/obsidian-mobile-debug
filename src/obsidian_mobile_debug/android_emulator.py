@@ -34,6 +34,7 @@ from .android_setup import (
     SetupConfig,
     SetupError,
     boot_state,
+    capture_failure_diagnostics,
     create_avd,
     default_state_dir,
     emulator_command,
@@ -370,6 +371,13 @@ def throwaway_emulator(
                     _open_obsidian(config, tools.adb, apk_path, report, progress)
                     report["readySeconds"] = round(time.monotonic() - booting, 1)
                     yield config.serial
+            except Exception:
+                # The emulator is about to go, and its log with it.
+                kept = workspace.with_name(f"{console_port}-failure-logcat.txt")
+                if capture_failure_diagnostics(tools.adb, config.serial, kept):
+                    report["failureLogcat"] = str(kept)
+                    progress(f"Kept Android's log: {kept}")
+                raise
             finally:
                 progress("Stopping the emulator and its adb server")
                 ports = (console_port, console_port + 1, server_port)

@@ -247,7 +247,8 @@ def cdp_targets(port: int, timeout: float = EVAL_TIMEOUT) -> list[dict[str, Any]
     except Exception as exc:
         raise DeviceError(
             f"Could not read the CDP target list on localhost:{port}: {exc}\n"
-            "Is the WebView still alive? Re-run after confirming Obsidian is foregrounded."
+            "Obsidian may have been closed or killed. Open it and retry; "
+            "`adb logcat -d` shows why it stopped."
         ) from exc
 
 

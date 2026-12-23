@@ -1502,12 +1502,12 @@ def _assert_cdp_health(config: SetupConfig, adb: Path, app_pid: int) -> None:
         )
 
 
-def capture_failure_diagnostics(config: SetupConfig, adb: Path) -> Path | None:
+def capture_failure_diagnostics(adb: Path, serial: str, path: Path) -> Path | None:
     """Persist isolated-runtime logcat before failure cleanup removes access."""
     try:
         result = _adb(
             adb,
-            config.serial,
+            serial,
             "logcat",
             "-d",
             "-v",
@@ -1517,7 +1517,6 @@ def capture_failure_diagnostics(config: SetupConfig, adb: Path) -> Path | None:
         )
         if not result.stdout.strip():
             return None
-        path = config.state_dir / f"{config.avd}-failure-logcat.txt"
         path.write_text(result.stdout)
         path.chmod(0o600)
         return path
@@ -1649,7 +1648,11 @@ def setup(config: SetupConfig) -> dict[str, Any]:
             },
         }
     except BaseException:
-        diagnostics = capture_failure_diagnostics(config, tools["adb"])
+        diagnostics = capture_failure_diagnostics(
+            tools["adb"],
+            config.serial,
+            config.state_dir / f"{config.avd}-failure-logcat.txt",
+        )
         if diagnostics:
             print(f"failure logcat: {diagnostics}", file=sys.stderr, flush=True)
         if pid is not None:

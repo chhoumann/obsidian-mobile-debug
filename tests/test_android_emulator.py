@@ -8,6 +8,7 @@ import os
 import signal
 import socket
 import sys
+from pathlib import Path
 
 import pytest
 from fake_cdp import cdp_server
@@ -118,6 +119,23 @@ def test_an_emulator_that_dies_while_booting_shows_its_log(sdk, tmp_path, capsys
     error = capsys.readouterr().err
     assert "could not allocate guest memory" in error
     assert "omd android doctor" in error
+    assert_nothing_left(sdk, tmp_path)
+
+
+def test_a_failed_run_keeps_androids_log(sdk, tmp_path):
+    report = {}
+    with (
+        pytest.raises(RuntimeError),
+        android_emulator.throwaway_emulator(
+            sdk=str(sdk.root),
+            apk=str(sdk.apk),
+            bundle="md.obsidian",
+            report=report,
+            progress=android_emulator.Progress(quiet=True),
+        ),
+    ):
+        raise RuntimeError("Obsidian died")
+    assert "FATAL EXCEPTION" in Path(report["failureLogcat"]).read_text()
     assert_nothing_left(sdk, tmp_path)
 
 

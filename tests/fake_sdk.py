@@ -88,6 +88,8 @@ def device(command):
             return "mCurrentFocus=Window{1 u0 md.obsidian/md.obsidian.MainActivity}"
         case ["forward", "tcp:0", _]:
             return os.environ["OMD_FAKE_CDP_PORT"]
+        case ["logcat", "-d", *_]:
+            return "E AndroidRuntime: FATAL EXCEPTION: main"
         case ["push", local, remote]:
             shutil.copy(local, state / remote.replace("/", "_"))
         case ["shell", "sha256sum", remote]:
