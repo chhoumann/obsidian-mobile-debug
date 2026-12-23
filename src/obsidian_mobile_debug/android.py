@@ -215,6 +215,10 @@ def _adb_errors(args: list[str], timeout: float) -> Generator[None]:
             f"adb not found ({adb_bin()!r}). `omd android doctor` shows how to install it; "
             "if it is installed, set ADB to its path."
         ) from exc
+    except OSError as exc:
+        from .android_setup import cannot_run
+
+        raise DeviceError(cannot_run(adb_bin(), exc)) from exc
     except subprocess.TimeoutExpired as exc:
         raise DeviceError(
             f"adb {command} did not finish within {timeout:.0f}s; the device transport "

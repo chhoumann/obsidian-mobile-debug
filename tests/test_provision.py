@@ -3,8 +3,12 @@
 import json
 
 import pytest
+from fake_phone import FakePhone, fake_device, outcome
 
+from obsidian_mobile_debug import android, ios
 from obsidian_mobile_debug import provision as prov
+from obsidian_mobile_debug.cli import build_parser
+from obsidian_mobile_debug.commands import cmd_provision
 from obsidian_mobile_debug.errors import OmdError
 
 
@@ -383,3 +387,37 @@ def test_vault_and_plugin_are_single_path_segments(bad):
         prov.resolve_vault_name(bad, "plugin")
     with pytest.raises(OmdError):
         prov.resolve_vault_name("omd-scratch", bad)
+
+
+@pytest.mark.parametrize("flags", [[], ["--open"]], ids=["closed", "open"])
+@pytest.mark.parametrize("platform", ["ios", "android"])
+def test_a_corrupt_plugin_comes_with_no_advice_to_activate_it(
+    monkeypatch, tmp_path, capsys, platform, flags
+):
+    truncated = {"bytes": 9, "wantBytes": 17, "sha256": "a", "wantSha256": "b"}
+
+    async def truncating_afc(*_args):
+        return truncated | {"ok": False}
+
+    monkeypatch.setattr(ios, "afc_put_verified", truncating_afc)
+    monkeypatch.setattr(
+        android.AndroidDevice,
+        "push_plugin_files",
+        lambda *_args: {"main.js": truncated | {"ok": False}},
+    )
+    (tmp_path / "main.js").write_text("// a plugin build")
+    (tmp_path / "manifest.json").write_text("{}")
+    # Obsidian already has the scratch vault open and trusted.
+    vault = "documents/demo-omd-scratch"
+    if platform == "android":
+        vault = "/storage/emulated/0/Documents/demo-omd-scratch"
+    phone = FakePhone(vault, {vault})
+    args = build_parser().parse_args(
+        [platform, "provision", "--plugin", "demo", "--repo", str(tmp_path), *flags]
+    )
+    result = outcome(cmd_provision(fake_device(platform, phone), args))
+    report = json.loads(capsys.readouterr().out)
+    assert "openVaultHint" not in report, "omd advised activating a corrupt plugin"
+    assert report["opened"] is None
+    assert "main.js (9 of 17 bytes" in str(result)
+    assert "did not activate" in str(result)

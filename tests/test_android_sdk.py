@@ -1,6 +1,7 @@
 """SDK discovery and the doctor: every problem comes with the command that fixes it."""
 
 import json
+import shutil
 import threading
 import urllib.error
 
@@ -10,6 +11,7 @@ from fake_sdk import FakeSdk
 
 from obsidian_mobile_debug import android, android_sdk, android_setup
 from obsidian_mobile_debug.cli import main
+from obsidian_mobile_debug.errors import OmdError
 
 
 @pytest.fixture
@@ -176,10 +178,54 @@ def test_doctor_fails_a_tool_that_does_not_run(sdk, capsys, tool, name):
     assert "--uninstall" in checks[name]["fix"] and name in checks[name]["fix"]
 
 
-def test_doctor_fails_a_tool_that_cannot_be_executed(sdk, capsys):
-    sdk.adb.chmod(0o644)
+@pytest.mark.parametrize(
+    ("path", "name"),
+    [
+        ("platform-tools/adb", "platform-tools"),
+        ("emulator/emulator", "emulator"),
+        ("cmdline-tools/latest/bin/sdkmanager", "cmdline-tools"),
+        ("cmdline-tools/latest/bin/avdmanager", "cmdline-tools"),
+        ("build-tools/34.0.0/apksigner", "apksigner"),
+    ],
+)
+def test_a_tool_that_is_not_executable_is_caught_before_a_run(
+    sdk, tmp_path, capsys, path, name
+):
+    apksigner = sdk.root / "build-tools/34.0.0/apksigner"
+    apksigner.parent.mkdir(parents=True)
+    shutil.copy(sdk.state / "apksigner", apksigner)
+    tool = sdk.root / path
+    tool.chmod(0o644)
     code, checks = doctor(capsys, sdk)
-    assert code == 2 and checks["platform-tools"]["status"] == "fail"
+    assert code == 2, f"doctor called a machine ready that cannot run {tool.name}"
+    assert checks[name]["status"] == "fail"
+    assert checks[name]["fix"] == f"chmod +x {tool}"
+
+    for file in ("main.js", "manifest.json"):
+        (tmp_path / file).write_text("{}")
+    build = ["--plugin", "demo", "--repo", str(tmp_path)]
+    argv = ["android", "verify", "--ephemeral", "--json", *sdk.flags, *build]
+    assert main(argv) == 1
+    assert f"chmod +x {tool}" in json.loads(capsys.readouterr().err)["error"]
+
+
+def test_running_a_file_that_is_not_executable_is_a_plain_error(monkeypatch, tmp_path):
+    tool = tmp_path / "tool"
+    tool.touch(0o644)
+    with pytest.raises(OmdError, match=r"chmod \+x"):
+        android_setup.run([tool])
+    monkeypatch.setenv("ADB", str(tool))
+    with pytest.raises(OmdError, match=r"chmod \+x"):
+        android.run_adb(["devices"])
+
+
+def test_doctor_fails_an_apksigner_that_does_not_run(sdk, capsys):
+    apksigner = sdk.root / "build-tools/34.0.0/apksigner"
+    apksigner.parent.mkdir(parents=True)
+    apksigner.write_text("#!/bin/sh\necho broken jar >&2; exit 1\n")
+    apksigner.chmod(0o755)
+    code, checks = doctor(capsys, sdk)
+    assert code == 2 and "broken jar" in checks["apksigner"]["detail"]
 
 
 def test_apksigner_installs_into_a_managed_sdk_that_lacks_it(home, tmp_path):

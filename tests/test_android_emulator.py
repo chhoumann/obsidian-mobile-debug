@@ -9,6 +9,7 @@ import pty
 import random
 import re
 import select
+import shlex
 import signal
 import socket
 import subprocess
@@ -284,15 +285,24 @@ def test_background_processes_end_with_the_command(sdk, obsidian, tmp_path):
 class Terminal:
     """``omd android emulator`` in a real terminal, as someone would use it."""
 
-    def __init__(self, sdk):
+    def __init__(self, sdk, *command, size=(24, 80), through=None):
         self.primary, secondary = pty.openpty()
+        termios.tcsetwinsize(secondary, size)
         code = (
             "import pathlib, sys; from obsidian_mobile_debug import android_sdk, cli; "
             f"android_sdk.KVM = pathlib.Path({str(android_sdk.KVM)!r}); "
             "sys.exit(cli.main(sys.argv[1:]))"
         )
+        argv = [sys.executable, "-c", code, "android", "emulator", *sdk.flags]
+        argv += command
+        if through:
+            # What an interactive shell does for `omd ... &`.
+            through.write_text(
+                f'set -m; {shlex.join(argv)} & wait $!; echo "background exit $?"'
+            )
+            argv = ["bash", str(through)]
         self.process = subprocess.Popen(
-            [sys.executable, "-c", code, "android", "emulator", *sdk.flags],
+            argv,
             stdin=secondary,
             stdout=secondary,
             stderr=secondary,
@@ -308,13 +318,24 @@ class Terminal:
 
     def __exit__(self, *_exc):
         self.stop()  # does nothing once the test has passed
-        os.close(self.primary)
+        self.close()
+
+    def close(self):
+        if self.primary is not None:
+            os.close(self.primary)
+        self.primary = None
 
     def _read(self):
-        if select.select([self.primary], [], [], 0.2)[0]:
+        if self.primary is None:
+            time.sleep(0.2)
+        elif select.select([self.primary], [], [], 0.2)[0]:
             # Linux reports a terminal nobody has open any more as an error.
             with contextlib.suppress(OSError):
                 self.output += os.read(self.primary, 4096).decode(errors="replace")
+
+    def settings(self):
+        assert self.primary is not None
+        return termios.tcgetattr(self.primary)
 
     def expect(self, text):
         deadline = time.monotonic() + 30
@@ -326,6 +347,9 @@ class Terminal:
     def stop(self):
         """Send SIGTERM and return the exit code."""
         self.process.terminate()
+        return self.wait()
+
+    def wait(self):
         deadline = time.monotonic() + 30
         # macOS keeps a process until its terminal output has been read.
         while self.process.poll() is None:
@@ -336,6 +360,7 @@ class Terminal:
         return self.process.returncode
 
     def type(self, keys):
+        assert self.primary is not None
         os.write(self.primary, keys.encode())
 
 
@@ -362,6 +387,46 @@ def test_the_shell_works_like_a_terminal_and_ends_with_its_jobs(
         assert terminal.stop() == 128 + signal.SIGTERM
     assert not still_running(int(pid_file.read_text())), "a shell job was orphaned"
     assert_nothing_left(sdk, tmp_path)
+
+
+@pytest.mark.parametrize("job", ["sleep 300 &", "nohup sleep 300 >/dev/null 2>&1 &"])
+def test_jobs_left_in_the_background_end_with_the_shell(sdk, obsidian, tmp_path, job):
+    pid_file = tmp_path / "job"
+    with Terminal(sdk) as terminal:
+        terminal.expect("exit the shell to erase the emulator")
+        terminal.type(f"{job} echo $! > {pid_file}; exit\n")
+        assert terminal.wait() == 0
+    assert not still_running(int(pid_file.read_text())), "a background job was orphaned"
+    assert_nothing_left(sdk, tmp_path)
+
+
+def test_closing_the_terminal_window_erases_the_emulator(sdk, obsidian, tmp_path):
+    pid_file = tmp_path / "job"
+    with Terminal(sdk) as terminal:
+        terminal.expect("exit the shell to erase the emulator")
+        terminal.type(f"sleep 300 & echo $! > {pid_file}; echo up-$((40 + 2))\n")
+        terminal.expect("up-42")
+        terminal.close()
+        assert terminal.process.wait(30) != 0
+    assert not still_running(int(pid_file.read_text())), "a background job was orphaned"
+    assert_nothing_left(sdk, tmp_path)
+
+
+def test_a_command_gets_the_size_of_the_terminal_and_can_ask_questions(sdk, obsidian):
+    script = "stty size; read answer < /dev/tty; echo got-$answer"
+    with Terminal(sdk, "--", "sh", "-c", script, size=(33, 101)) as terminal:
+        before = terminal.settings()
+        terminal.expect("33 101")
+        terminal.type("yes\n")
+        terminal.expect("got-yes")
+        assert terminal.wait() == 0
+        assert terminal.settings() == before, "omd left the terminal in raw mode"
+
+
+def test_a_run_in_the_background_is_not_suspended(sdk, obsidian, tmp_path):
+    script = tmp_path / "background.sh"
+    with Terminal(sdk, "--", "sh", "-c", "exit 7", through=script) as terminal:
+        terminal.expect("background exit 7")
 
 
 def still_running(pid):
@@ -393,6 +458,39 @@ def test_a_port_taken_by_another_adb_server_is_left_alone(sdk, monkeypatch, caps
     assert "adb server" in capsys.readouterr().err
     assert "kill-server" not in sdk.adb_calls(), "omd stopped another adb server"
     assert not (sdk.state / "emulator.json").exists()
+
+
+def test_another_adb_server_on_the_port_of_one_that_died_is_left_alone(
+    sdk, obsidian, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(android_emulator, "STOP_TIMEOUT", 1.0)
+    other = tmp_path / "other"
+    # Our server dies, then someone else's takes over its port.
+    code = f"""if True:
+        import os, pathlib, signal, socket, subprocess, sys, time
+        port = int(os.environ["ANDROID_ADB_SERVER_PORT"])
+        os.kill(int(open({str(sdk.state / "server.pid")!r}).read()), signal.SIGKILL)
+        time.sleep(0.5)
+        server = subprocess.Popen(
+            [os.environ["ADB"], "serve", str(port)], start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        pathlib.Path({str(other)!r}).write_text(str(server.pid))
+        pathlib.Path({str(sdk.state)!r}, f"server-{{port}}").write_text(str(server.pid))
+        while socket.socket().connect_ex(("127.0.0.1", port)): time.sleep(0.05)
+    """
+    run_in_emulator(sdk, *python(code))
+    pid = int(other.read_text())
+    try:
+        assert "kill-server" not in sdk.adb_calls(), "omd stopped another adb server"
+        assert alive(pid)
+    finally:
+        os.kill(pid, signal.SIGKILL)
+
+
+def test_a_command_cannot_replace_the_private_adb_server(sdk, obsidian):
+    assert run_in_emulator(sdk, "true") == 0
+    assert sdk.started("server")["env"].get("ADB_REJECT_KILL_SERVER") == "1"
 
 
 def test_a_missing_command_is_reported_before_booting(sdk, capsys):

@@ -58,7 +58,7 @@ omd android verify --ephemeral --plugin my-plugin --repo . \
   --data seed.json --probe ./probes/works.js --screenshot-dir shots
 ```
 
-To run anything else, put it after `emulator --`. Inside, `adb` and every `omd android` command already point at the emulator, even if `adb` is not on your `PATH`. `omd` exits with your command's exit code, and stops anything the command left running.
+To run anything else, put it after `emulator --`. Inside, `adb` and every `omd android` command already point at the emulator, even if `adb` is not on your `PATH`. `omd` exits with your command's exit code, and stops anything the command left running, background jobs included.
 
 ```shell
 omd android emulator -- npm run test:android

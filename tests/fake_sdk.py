@@ -121,6 +121,7 @@ elif args[0] == "serve":
     signal.pause()
 elif "nodaemon" in args:
     (state / "server.json").write_text(json.dumps({"args": args, "env": dict(os.environ)}))
+    (state / "server.pid").write_text(str(os.getpid()))
     reply = int(args[args.index("--reply-fd") + 1])
     listen(int(os.environ["ANDROID_ADB_SERVER_PORT"]))
     os.write(reply, b"OK\\n")

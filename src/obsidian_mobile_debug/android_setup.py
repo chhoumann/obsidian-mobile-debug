@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -250,6 +251,16 @@ def config_from_args(args: Any) -> SetupConfig:
     )
 
 
+def cannot_run(executable: str | Path, exc: OSError) -> str:
+    """Why a program did not start, and what to do about it."""
+    if isinstance(exc, FileNotFoundError):
+        return f"Required executable not found: {executable}"
+    if isinstance(exc, PermissionError):
+        fix = shlex.join(["chmod", "+x", str(executable)])
+        return f"{executable} is not executable. Fix: {fix}"
+    return f"Cannot run {executable}: {exc.strerror}"
+
+
 def run(
     command: Sequence[str | Path],
     *,
@@ -271,8 +282,8 @@ def run(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
         )
-    except FileNotFoundError as exc:
-        raise SetupError(f"Required executable not found: {rendered[0]}") from exc
+    except OSError as exc:
+        raise SetupError(cannot_run(rendered[0], exc)) from exc
     except subprocess.TimeoutExpired as exc:
         raise SetupError(f"Timed out after {timeout}s: {' '.join(rendered)}") from exc
     except subprocess.CalledProcessError as exc:

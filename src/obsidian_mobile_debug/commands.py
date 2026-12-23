@@ -108,16 +108,18 @@ async def cmd_provision(device: Device, args: argparse.Namespace) -> int:
             opened = await in_vault(device, open_vault)
             await in_vault(device, _done, expected=vault_name)
 
-    print_json(
-        {
-            "action": "provision",
-            "vaultName": vault_name,
-            "vaultNameSource": vault_name_source,
-            **provisioned,
-            "opened": opened,
-            "openVaultHint": prov.open_hint(args.open, args.plugin, device.platform),
-        }
-    )
+    report = {
+        "action": "provision",
+        "vaultName": vault_name,
+        "vaultNameSource": vault_name_source,
+        **provisioned,
+        "opened": opened,
+    }
+    if verified:
+        report["openVaultHint"] = prov.open_hint(
+            args.open, args.plugin, device.platform
+        )
+    print_json(report)
     if not verified:
         require_verified(provisioned["plugin"]["pushed"])
     return 0
@@ -132,7 +134,8 @@ def require_verified(pushed: dict[str, dict[str, Any]]) -> None:
     ]
     if differing:
         raise OmdError(
-            f"The device's copy differs from your build: {', '.join(differing)}.\n"
+            f"The device's copy differs from your build: {', '.join(differing)}. "
+            "omd did not activate it.\n"
             "Check the free storage on the device, then run the command again."
         )
 

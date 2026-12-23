@@ -135,9 +135,16 @@ def find_sdk(
 def _tool_output(*command: str | Path) -> tuple[bool, str]:
     try:
         result = run(command, check=False, timeout=60)
-    except (OSError, SetupError) as exc:
+    except SetupError as exc:
         return False, str(exc)
     return result.returncode == 0, result.stdout.strip()
+
+
+def _not_executable(name: str, tool: Path) -> Check | None:
+    if os.access(tool, os.X_OK):
+        return None
+    fix = shlex.join(["chmod", "+x", str(tool)])
+    return Check(name, "fail", f"{tool.name} is not executable", fix)
 
 
 def _check_package(sdk: Sdk, package: str, tool: Path, flag: str, label: str) -> Check:
@@ -146,6 +153,8 @@ def _check_package(sdk: Sdk, package: str, tool: Path, flag: str, label: str) ->
         return Check(
             package, "fail", f"{tool.name} is missing", sdk.install_command(package)
         )
+    if problem := _not_executable(package, tool):
+        return problem
     ok, output = _tool_output(tool, flag)
     if not ok:
         reason = output.splitlines()[-1] if output else "no output"
@@ -176,6 +185,9 @@ def _check_commandline_tools(sdk: Sdk) -> Check:
             "sdkmanager and avdmanager are missing",
             sdk.install_command("cmdline-tools;latest"),
         )
+    for tool in (sdk.sdkmanager, sdk.avdmanager):
+        if problem := _not_executable(name, tool):
+            return problem
     # Running it also proves a new enough Java is installed.
     ok, output = _tool_output(sdk.sdkmanager, "--version")
     if ok and output:
@@ -238,8 +250,20 @@ def _check_system_image(sdk: Sdk) -> Check:
 
 def _check_apksigner(sdk: Sdk) -> Check:
     name = "apksigner"
-    if sdk.apksigner:
-        return Check(name, "ok", f"build-tools {sdk.apksigner.parent.name}")
+    if apksigner := sdk.apksigner:
+        if problem := _not_executable(name, apksigner):
+            return problem
+        version = apksigner.parent.name
+        ok, output = _tool_output(apksigner, "--version")
+        if ok:
+            return Check(name, "ok", f"build-tools {version}")
+        reason = output.splitlines()[-1] if output else "no output"
+        return Check(
+            name,
+            "fail",
+            f"apksigner does not run: {reason}",
+            sdk.reinstall_command(f"build-tools;{version}"),
+        )
     fix = sdk.install_command(BUILD_TOOLS)
     if not (sdk.root / "licenses" / "android-sdk-license").is_file():
         return Check(name, "fail", "build-tools are not installed", fix)

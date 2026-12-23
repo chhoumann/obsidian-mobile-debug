@@ -25,9 +25,8 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Generator, Mapping
-from dataclasses import dataclass, field
-from functools import partial
+from collections.abc import Generator, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +36,7 @@ from .android_setup import (
     SetupConfig,
     SetupError,
     boot_state,
+    cannot_run,
     capture_failure_diagnostics,
     create_avd,
     default_state_dir,
@@ -51,6 +51,9 @@ from .cli import DEFAULT_BUNDLE
 from .device import current_vault
 from .errors import OmdError
 from .paths import user_path
+from .terminal import Command, end_session
+
+Popen = subprocess.Popen[bytes]
 
 # An adb server adopts any emulator whose adb port is 5555-5585. Console ports
 # above that keep this one out of the developer's own `adb devices`. 5682 is the
@@ -63,7 +66,7 @@ BOOT_TIMEOUT = 600.0
 # so killing it after that loses nothing.
 STOP_TIMEOUT = 30.0
 # What `docker stop` gives a process to finish after SIGTERM.
-CHILD_TIMEOUT = 10.0
+COMMAND_TIMEOUT = 10.0
 
 
 class Progress:
@@ -255,9 +258,9 @@ def _announce(server_port: int, console_port: int) -> None:
 def _wait_for_boot(
     config: SetupConfig,
     adb: Path,
-    process: subprocess.Popen[bytes],
+    process: Popen,
     log: Path,
-    server: subprocess.Popen[bytes],
+    server: Popen,
     server_port: int,
 ) -> dict[str, str]:
     deadline = time.monotonic() + BOOT_TIMEOUT
@@ -286,72 +289,60 @@ def _wait_for_boot(
         time.sleep(2)
 
 
-def _group_exists(process: subprocess.Popen[Any]) -> bool:
-    process.poll()  # reap the leader, which would otherwise keep the group alive
-    try:
-        os.killpg(process.pid, 0)
-    except (ProcessLookupError, PermissionError):  # macOS: only zombies are left
-        return False
-    return True
-
-
-def _stop_group(process: subprocess.Popen[Any], timeout: float) -> None:
-    """Stop a process that leads its own group, and everything it started there."""
-    for signum in (signal.SIGTERM, signal.SIGKILL):
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signum)
-        deadline = time.monotonic() + timeout
-        while _group_exists(process) and time.monotonic() < deadline:
-            time.sleep(0.05)
-    process.wait()
+def _spawn(
+    command: Sequence[str | Path],
+    log: Path,
+    env: Mapping[str, str],
+    pass_fds: Sequence[int] = (),
+) -> Popen:
+    """Start one of our own long-running processes, in a session we can end."""
+    with log.open("wb") as output:
+        try:
+            return subprocess.Popen(
+                command,
+                env=env,
+                pass_fds=pass_fds,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                # Ctrl-C reaches omd alone, which then stops everything in order.
+                start_new_session=True,
+            )
+        except OSError as exc:
+            raise SetupError(cannot_run(command[0], exc)) from exc
 
 
 def _start_adb_server(
     sdk: Sdk, serial: str, environ: Mapping[str, str], log: Path
-) -> subprocess.Popen[bytes]:
+) -> Popen:
     """Run the private adb server as our own child, so it is ours to stop.
 
     adb answers on the reply pipe only once it holds the port. If something else
     took the port first, adb exits instead and that other server is left alone.
     """
     reader, writer = os.pipe()
-    with log.open("wb") as output:
-        server = subprocess.Popen(
+    try:
+        server = _spawn(
             [sdk.adb, "--one-device", serial, "server", "nodaemon"]
             + ["--reply-fd", str(writer)],
-            env=environ,
+            log,
+            # `adb kill-server` in a command would otherwise put a server in its
+            # place that omd does not own.
+            env={**environ, "ADB_REJECT_KILL_SERVER": "1"},
             pass_fds=(writer,),
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
         )
-    os.close(writer)
+    finally:
+        os.close(writer)
     with open(reader, "rb") as reply:
         ready = bool(select.select([reply], [], [], STOP_TIMEOUT)[0]) and reply.read(2)
     if ready != b"OK":
-        _stop_group(server, STOP_TIMEOUT)
+        end_session(server, STOP_TIMEOUT)
         raise SetupError(
             f"The private adb server did not start:\n{_log_tail(log)}\n"
             "Retry. If it fails again, update adb: "
             + sdk.install_command("platform-tools")
         )
     return server
-
-
-def _start_emulator(
-    config: SetupConfig, emulator: Path, log: Path, environ: Mapping[str, str]
-) -> subprocess.Popen[bytes]:
-    with log.open("wb") as output:
-        return subprocess.Popen(
-            [*emulator_command(config, emulator, "on"), "-no-snapshot"],
-            env=environ,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            # Ctrl-C reaches omd alone, which then stops everything in order.
-            start_new_session=True,
-        )
 
 
 @dataclass
@@ -363,29 +354,26 @@ class Throwaway:
     workspace: Path
     ports: list[int]
     adb: Path
-    server: subprocess.Popen[bytes] | None = None
-    emulator: subprocess.Popen[bytes] | None = None
-    children: list[Callable[[], None]] = field(default_factory=list)
+    server: Popen | None = None
+    emulator: Popen | None = None
+    command: Command | None = None
 
-    def run(self, command: list[str]) -> int:
-        """Run ``command`` to its end; what it leaves behind stops with the emulator."""
-        # An interactive shell needs the terminal's own session for job control.
-        shell = (
-            sys.stdin.isatty()
-            and len(command) == 1
-            and Path(command[0]).name in {"sh", "bash", "zsh", "fish"}
-        )
+    def run(self, argv: list[str]) -> int:
+        """Run a command to its end, and stop whatever it leaves behind."""
         with self.signals.paused():
             try:
-                process = subprocess.Popen(command, start_new_session=not shell)
+                self.command = Command(argv)
             except OSError as exc:
-                raise OmdError(f"Cannot run {command[0]}: {exc.strerror}") from exc
-            self.children.append(
-                partial(_hang_up if shell else _stop_group, process, CHILD_TIMEOUT)
-            )
-        code = process.wait()
-        # Shells report a child killed by signal n as 128+n.
-        return code if code >= 0 else 128 - code
+                raise OmdError(cannot_run(argv[0], exc)) from exc
+        code = self.command.wait()
+        with self.signals.paused():
+            self._end_command()
+        return code
+
+    def _end_command(self) -> None:
+        if self.command:
+            self.command.end(COMMAND_TIMEOUT)
+            self.command = None
 
     def keep_log(self, path: Path) -> bool:
         """Save Android's log, if there is a device to ask."""
@@ -396,15 +384,11 @@ class Throwaway:
 
     def erase(self) -> dict[str, Any]:
         """Stop everything, delete the workspace, and report what is left."""
-        for stop in self.children:
-            stop()
+        self._end_command()
+        # Only processes omd started, never whatever holds a port by now.
         for process in (self.emulator, self.server):
             if process:
-                _stop_group(process, STOP_TIMEOUT)
-        if self.server and _is_listening(self.ports[-1]):
-            # Ours is gone, so a command restarted adb on this port meanwhile.
-            with contextlib.suppress(SetupError):
-                run([self.adb, "kill-server"], check=False, timeout=STOP_TIMEOUT)
+                end_session(process, STOP_TIMEOUT)
         # A process releases its port, and the emulator's crash reporter its
         # files, moments after it is told to stop.
         deadline = time.monotonic() + STOP_TIMEOUT
@@ -421,17 +405,6 @@ class Throwaway:
             "portsStillOpen": busy,
             "workspaceRemoved": removed,
         }
-
-
-def _hang_up(shell: subprocess.Popen[Any], timeout: float) -> None:
-    """End an interactive shell, which ignores SIGTERM but passes SIGHUP to its jobs."""
-    if shell.poll() is None:
-        shell.send_signal(signal.SIGHUP)
-        try:
-            shell.wait(timeout)
-        except subprocess.TimeoutExpired:
-            shell.kill()
-            shell.wait()
 
 
 def _open_obsidian(
@@ -525,7 +498,11 @@ def throwaway_emulator(
             )
             ports.append(server_port)
             log = workspace / "emulator.log"
-            session.emulator = _start_emulator(config, tools.emulator, log, private)
+            session.emulator = _spawn(
+                [*emulator_command(config, tools.emulator, "on"), "-no-snapshot"],
+                log,
+                env=private,
+            )
             with signals.armed():
                 state = _wait_for_boot(
                     config,
@@ -554,9 +531,10 @@ def throwaway_emulator(
             progress("Emulator erased" if clean else f"Left behind: {teardown}")
     if not clean:
         raise SetupError(
-            f"The run finished, but its emulator was not fully erased: {teardown}\n"
-            f"Delete {workspace} and stop whatever holds those ports "
-            "(lsof -iTCP -sTCP:LISTEN)."
+            f"The run finished, but not everything is gone: {teardown}\n"
+            f"Delete {workspace} if it is still there. omd stopped every process it "
+            "started, so an open port belongs to something else: "
+            "lsof -nP -iTCP -sTCP:LISTEN"
         )
 
 
