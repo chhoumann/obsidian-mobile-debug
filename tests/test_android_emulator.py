@@ -2,6 +2,7 @@
 
 import contextlib
 import fcntl
+import itertools
 import json
 import os
 import signal
@@ -138,8 +139,21 @@ def test_ignored_signals_stay_ignored(monkeypatch):
         signal.signal(signal.SIGHUP, previous)
 
 
-def test_workspace_skips_ports_in_use_and_clears_a_killed_runs_files(tmp_path):
-    first, second, third = android_emulator.CONSOLE_PORTS[:3]
+def free_port_pairs(count):
+    """Console ports whose pair is free on this machine right now."""
+    pairs = (port for port in range(20000, 30000, 2) if _pair_is_free(port))
+    return list(itertools.islice(pairs, count))
+
+
+def _pair_is_free(port):
+    return android_emulator._is_free(port) and android_emulator._is_free(port + 1)
+
+
+def test_workspace_skips_ports_in_use_and_clears_a_killed_runs_files(
+    monkeypatch, tmp_path
+):
+    first, second, third = ports = free_port_pairs(3)
+    monkeypatch.setattr(android_emulator, "CONSOLE_PORTS", ports)
     leftover = tmp_path / str(third) / "avd/userdata.img"
     leftover.parent.mkdir(parents=True)
     leftover.touch()

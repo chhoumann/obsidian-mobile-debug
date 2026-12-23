@@ -8,6 +8,7 @@ Every process appends its pid to ``pids`` in the state directory.
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 APK_SIGNER = "bd3bd52f4427b5ab7f8059d071a35e3de943c646546d32313da5f1cac254b7e4"
@@ -170,9 +171,17 @@ class FakeSdk:
         return json.loads((self.state / f"{name}.json").read_text())
 
     def running(self) -> list[int]:
-        """Started processes that are still alive."""
-        pids = (self.state / "pids").read_text().split()
-        return [int(pid) for pid in pids if _alive(int(pid))]
+        """Started processes that stay alive.
+
+        A stopped process releases its ports a moment before it is gone.
+        """
+        pids = [int(pid) for pid in (self.state / "pids").read_text().split()]
+        deadline = time.monotonic() + 5
+        while (alive := [pid for pid in pids if _alive(pid)]) and (
+            time.monotonic() < deadline
+        ):
+            time.sleep(0.05)
+        return alive
 
 
 def _alive(pid: int) -> bool:
