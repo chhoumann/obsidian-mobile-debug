@@ -134,6 +134,9 @@ def test_play_services_are_off_before_obsidian_opens(sdk, obsidian):
     assert off in commands, "Play services can take Obsidian down"
     opened = "shell am start -n md.obsidian/.MainActivity"
     assert commands.index(off) < commands.index(opened)
+    quiet = "shell settings put global heads_up_notifications_enabled 0"
+    assert quiet in commands, "apps that miss Play services cover Obsidian's toolbar"
+    assert commands.index(quiet) < commands.index(off)
 
 
 def test_a_failed_run_keeps_androids_log(sdk, tmp_path):

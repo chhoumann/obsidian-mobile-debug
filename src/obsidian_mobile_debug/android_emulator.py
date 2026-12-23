@@ -327,13 +327,15 @@ def _open_obsidian(
     progress: Progress,
 ) -> None:
     progress("Installing and opening Obsidian")
-    # Obsidian uses a font provider in Play services, so Android kills both when
-    # Play services stalls on its first-boot work, as it does on a busy machine.
-    run(
-        [adb, "-s", config.serial, "shell", "pm", "disable-user", "--user", "0"]
-        + ["com.google.android.gms"],
-        timeout=120,
-    )
+    for command in (
+        # A notification must never cover Obsidian or catch a tap meant for it.
+        "settings put global heads_up_notifications_enabled 0",
+        # Obsidian uses a font provider in Play services, so Android kills both
+        # when Play services stalls on its first-boot work, as it does on a busy
+        # machine.
+        "pm disable-user --user 0 com.google.android.gms",
+    ):
+        run([adb, "-s", config.serial, "shell", *command.split()], timeout=120)
     pid, _socket = install_and_launch(config, adb, apk)
     report["obsidian"] = verify_android_sandbox(config, adb, pid)
     AndroidDevice(config.serial, config.bundle).wait_until_on_screen()
