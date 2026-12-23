@@ -5,11 +5,15 @@ import fcntl
 import itertools
 import json
 import os
+import pty
 import random
 import re
+import select
 import signal
 import socket
+import subprocess
 import sys
+import termios
 import time
 from pathlib import Path
 
@@ -275,6 +279,61 @@ def test_background_processes_end_with_the_command(sdk, obsidian, tmp_path):
     pid_file = tmp_path / "descendant"
     assert run_in_emulator(sdk, "sh", "-c", f"sleep 300 & echo $! > {pid_file}") == 0
     assert not still_running(int(pid_file.read_text())), "a descendant was orphaned"
+
+
+class Terminal:
+    """``omd android emulator`` in a real terminal, as someone would use it."""
+
+    def __init__(self, sdk):
+        self.primary, secondary = pty.openpty()
+        code = (
+            "import pathlib, sys; from obsidian_mobile_debug import android_sdk, cli; "
+            f"android_sdk.KVM = pathlib.Path({str(android_sdk.KVM)!r}); "
+            "sys.exit(cli.main(sys.argv[1:]))"
+        )
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", code, "android", "emulator", *sdk.flags],
+            stdin=secondary,
+            stdout=secondary,
+            stderr=secondary,
+            env=os.environ | {"SHELL": "/bin/bash", "HOME": str(sdk.state)},
+            start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),  # noqa: PLW1509
+        )
+        os.close(secondary)
+        self.output = ""
+
+    def expect(self, text):
+        deadline = time.monotonic() + 30
+        while text not in self.output:
+            ready, _, _ = select.select([self.primary], [], [], 1)
+            assert time.monotonic() < deadline, f"no {text!r} in {self.output!r}"
+            if ready:
+                self.output += os.read(self.primary, 4096).decode(errors="replace")
+        self.output = self.output.split(text, 1)[1]
+
+    def type(self, keys):
+        os.write(self.primary, keys.encode())
+
+
+def test_the_shell_works_like_a_terminal_and_ends_with_its_jobs(
+    sdk, obsidian, tmp_path
+):
+    pid_file = tmp_path / "job"
+    terminal = Terminal(sdk)
+    terminal.expect("exit the shell to erase the emulator")
+    terminal.type(f"sleep 300 & echo $! > {pid_file}\n")
+    # The shell echoes what is typed, so expect something only it can work out.
+    terminal.type("case $- in *m*) echo job-control-$((40 + 1));; esac\n")
+    terminal.expect("job-control-41")
+    terminal.type("\x03")  # Ctrl-C at the prompt
+    terminal.type("echo still-$((40 + 2))\n")
+    terminal.expect("still-42")
+    assert terminal.process.poll() is None, "Ctrl-C at the prompt erased the emulator"
+    terminal.process.send_signal(signal.SIGTERM)
+    assert terminal.process.wait(30) == 128 + signal.SIGTERM
+    assert not still_running(int(pid_file.read_text())), "a shell job was orphaned"
+    assert_nothing_left(sdk, tmp_path)
 
 
 def still_running(pid):
