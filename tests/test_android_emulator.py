@@ -126,6 +126,16 @@ def test_an_emulator_that_dies_while_booting_shows_its_log(sdk, tmp_path, capsys
     assert_nothing_left(sdk, tmp_path)
 
 
+def test_play_services_are_off_before_obsidian_opens(sdk, obsidian):
+    # Android kills Obsidian along with a Play services process that stalls.
+    assert run_in_emulator(sdk, "true") == 0
+    commands = sdk.device_commands()
+    off = "shell pm disable-user --user 0 com.google.android.gms"
+    assert off in commands, "Play services can take Obsidian down"
+    opened = "shell am start -n md.obsidian/.MainActivity"
+    assert commands.index(off) < commands.index(opened)
+
+
 def test_a_failed_run_keeps_androids_log(sdk, tmp_path):
     report = {}
     with (

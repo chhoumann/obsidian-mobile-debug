@@ -113,6 +113,8 @@ elif args[-1] == "start-server":
 elif args == ["kill-server"]:
     os.kill(int(server_file().read_text()), signal.SIGTERM)
 elif args[0] == "-s":
+    with open(state / "device-commands", "a") as log:
+        print(*args[2:], file=log)
     print(device(args[2:]))
 """
 
@@ -171,6 +173,9 @@ class FakeSdk:
     def started(self, name: str) -> dict:
         """Arguments and environment the emulator or adb server started with."""
         return json.loads((self.state / f"{name}.json").read_text())
+
+    def device_commands(self) -> list[str]:
+        return (self.state / "device-commands").read_text().splitlines()
 
     def running(self) -> list[int]:
         """Started processes that stay alive.

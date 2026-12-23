@@ -49,7 +49,7 @@ omd android verify --ephemeral --plugin my-plugin --repo .
 
 `doctor` checks that your machine is ready and prints the command that fixes each problem. You need Java 21, an Android SDK and hardware acceleration (KVM on Linux). Without an SDK, `omd android setup --sdk-only` installs one. This has been tested on Linux x86_64, not yet on macOS.
 
-A run takes a few minutes, mostly for Android to boot. It uses its own adb server and ports, so it never touches a phone you have plugged in, and several runs can go at once. `omd` checks the APK's checksum and Obsidian's signature before installing it.
+A run takes a few minutes, mostly for Android to boot. It uses its own adb server and ports, so it never touches a phone you have plugged in, and several runs can go at once. `omd` checks the APK's checksum and Obsidian's signature before installing it. Google Play services are turned off in the emulator, because on a busy machine they can stall and take Obsidian down with them.
 
 Seed your plugin's settings, run your own probe, and save a screenshot of each stage:
 
