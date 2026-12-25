@@ -49,8 +49,8 @@ constraint-dependencies = ["certifi>=2026.10.19"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# A stuck test prints where it is stuck and fails the run. Each wait in the tests
-# gives up after 30s, so only a wait without a limit gets this far.
+# A stuck test prints where it is stuck and fails the run. The slowest test takes
+# under 10s on CI, and a terminal that never answers fails its test after 30s.
 faulthandler_timeout = 120
 faulthandler_exit_on_timeout = true
 
