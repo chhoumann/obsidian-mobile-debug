@@ -41,3 +41,23 @@ def test_unknown_probe_raises_with_hint():
     with pytest.raises(OmdError) as excinfo:
         probes.resolve_probe_path("does_not_exist")
     assert "core_smoke" in str(excinfo.value)
+
+
+def test_core_smoke_reports_all_enabled_plugins():
+    import json
+    import shutil
+    import subprocess
+
+    if not shutil.which("node"):
+        pytest.skip("runs the bundled JavaScript in Node")
+    enabled = [f"plugin-{i}" for i in range(125)]
+    source = probes.load_probe("core_smoke")
+    script = f"""
+    const apiVersion = '1';
+    const app = {{vault: {{getName: () => 'Scratch'}}, workspace: {{layoutReady: true}},
+                  plugins: {{enabledPlugins: new Set({json.dumps(enabled)})}}}};
+    ({source}).then(result => console.log(JSON.stringify(result)));
+    """
+    result = json.loads(subprocess.check_output(["node", "-e", script]))
+    assert result["enabledPlugins"] == enabled
+    assert result["enabledPluginCount"] == len(enabled)

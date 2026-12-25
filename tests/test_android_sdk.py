@@ -12,6 +12,7 @@ from fake_sdk import FakeSdk
 from obsidian_mobile_debug import android, android_sdk, android_setup
 from obsidian_mobile_debug.cli import main
 from obsidian_mobile_debug.errors import OmdError
+from obsidian_mobile_debug.timeouts import Deadline
 
 
 @pytest.fixture
@@ -268,7 +269,7 @@ def test_an_unknown_home_directory_is_a_plain_error(
     home, monkeypatch, tmp_path, capsys, command
 ):
     FakeAdb(tmp_path, monkeypatch)
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     assert main(["android", *command]) == 1
     error = json.loads(capsys.readouterr().err)["error"]
     assert "~omd-nosuchuser" in error and "no such user" in error

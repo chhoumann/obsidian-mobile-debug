@@ -67,11 +67,11 @@ def test_android_setup_defaults():
     assert args.device == "pixel_6"
     assert args.gpu == "auto"
     assert args.acceleration == "auto"
-    assert args.adb_timeout == 1200
-    assert args.boot_timeout == 2400
+    assert args.adb_timeout is None
+    assert args.boot_timeout is None
     assert args.console_port == 5554
     assert args.adb_port == 5555
-    assert args.timeout_multiplier == 50
+    assert args.timeout_multiplier is None
     assert args.reset is False
     assert args.acknowledge_privileged_container is False
 
@@ -159,3 +159,31 @@ def test_android_provision_remove():
 def test_provision_open_flag_defaults_off():
     assert parse("android", "provision").open is False
     assert parse("ios", "provision", "--open").open is True
+
+
+@pytest.mark.parametrize("platform", ["ios", "android"])
+def test_eval_and_probe_deadlines_are_opt_in(platform):
+    assert parse(platform, "eval", "1").timeout is None
+    assert parse(platform, "eval", "1", "--timeout", "321").timeout == 321
+    verify = [platform, "verify", "--plugin", "demo", "--repo", "."]
+    assert parse(*verify).probe_timeout is None
+    assert parse(*verify, "--probe-timeout", "777").probe_timeout == 777
+
+
+def test_timeout_is_scoped_to_one_invocation(monkeypatch):
+    from obsidian_mobile_debug import android_setup, cli
+
+    seen = []
+
+    def run(*args, **kwargs):
+        seen.append(kwargs["timeout"])
+
+    def setup(args):
+        android_setup.run(["sdkmanager", "--update"])
+        return 0
+
+    monkeypatch.setattr(android_setup.subprocess, "run", run)
+    monkeypatch.setattr(android_setup, "setup_from_args", setup)
+    assert cli.main(["android", "setup", "--timeout", "3600"]) == 0
+    assert cli.main(["android", "setup"]) == 0
+    assert seen == [3600, None]

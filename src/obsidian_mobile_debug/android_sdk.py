@@ -391,7 +391,6 @@ def _install_apksigner(sdk: Sdk) -> Path:
         result = run(
             [sdk.sdkmanager, f"--sdk_root={root}", BUILD_TOOLS],
             check=False,
-            timeout=1800,
             input_text="",
         )
     # sdkmanager exits 0 even when it refuses to install a package.

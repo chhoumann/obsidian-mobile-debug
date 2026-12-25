@@ -14,15 +14,13 @@ pymobiledevice3 is imported lazily inside the connection helpers so argument
 parsing and ``--help`` work without a device connected or the transport
 installed. Broad ``except`` blocks that re-raise a ``DeviceError`` with a
 concrete next step are intentional: device errors are opaque and the hint is
-the value. Every usbmux request is bounded by ``TRANSPORT_TIMEOUT``, so a
-wedged transport fails instead of hanging the command.
+the value.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import base64
 import contextlib
 import hashlib
 import inspect
@@ -40,7 +38,6 @@ from uuid import uuid4
 from . import provision as prov
 from .commands import cmd_eval, cmd_provision, cmd_reload, print_json
 from .device import (
-    EVAL_TIMEOUT,
     choose_device,
     guard_real_vault,
     in_vault,
@@ -54,15 +51,10 @@ from .device import (
 from .errors import DeviceError, OmdError
 from .paths import user_path
 from .provision import validate_segment
+from .timeouts import timeout_seconds
 
 DEFAULT_BUNDLE = "md.obsidian"
 RESULT_TOKEN = "__omd_r"
-SOURCE_TOKEN = "__omd_src"
-EVAL_CHUNK_SIZE = 768
-# One usbmux request: a lockdown/inspector handshake (which may wait on the
-# Trust prompt) or one AFC transfer of plugin-sized files. Those finish in
-# seconds over USB; no reply within a minute means the transport is wedged.
-TRANSPORT_TIMEOUT = 60.0
 DEVICE_HINT = (
     "Unlock the phone, trust this computer, and confirm it is connected over USB."
 )
@@ -134,17 +126,18 @@ def plugin_dir_for(vault_path: str, plugin: str) -> str:
 
 # ---------- bounded usbmux requests ----------
 async def bounded(awaitable: Awaitable[T], what: str) -> T:
+    timeout = timeout_seconds()
     try:
-        async with asyncio.timeout(TRANSPORT_TIMEOUT):
+        async with asyncio.timeout(timeout):
             return await awaitable
     except TimeoutError as exc:
         raise DeviceError(
-            f"{what} got no reply within {TRANSPORT_TIMEOUT:.0f}s. {DEVICE_HINT}"
+            f"{what} got no reply before the request timed out. {DEVICE_HINT}"
         ) from exc
 
 
 class BoundedAFC:
-    """An AFC client whose every request is bounded by ``TRANSPORT_TIMEOUT``.
+    """Apply the caller’s optional timeout to each AFC request.
 
     pymobiledevice3 wraps its AFC methods in decorators, so they are told
     apart by what a call returns: an awaitable, or an async iterator (walk).
@@ -219,12 +212,56 @@ def device_id(lockdown: Any) -> str:
     )
 
 
+def _inspector(lockdown: Any) -> Any:
+    from pymobiledevice3.services.webinspector import (
+        ApplicationPage,
+        WebinspectorService,
+    )
+
+    class Inspector(WebinspectorService):
+        # get_open_application_pages(timeout) sleeps for the entire argument.
+        # Observe the actual application list (including an empty reply), then
+        # wait for each application's listing or disconnection instead.
+        listed = False
+        changed = asyncio.Event()
+
+        async def _handle_recv(self, plist: dict[str, Any]) -> None:
+            await super()._handle_recv(plist)
+            if plist["__selector"] == "_rpc_reportConnectedApplicationList:":
+                self.listed = True
+            self.changed.set()
+
+        async def pages(self) -> list[Any]:
+            receiver = self._recv_task
+            if receiver is None:
+                raise DeviceError("Web Inspector is not connected.")
+            receiver.add_done_callback(lambda _: self.changed.set())
+            await self._get_connected_applications()
+            while (
+                not self.listed
+                or self.connected_application.keys() - self.application_pages.keys()
+            ):
+                if receiver.done():
+                    await receiver
+                    raise DeviceError(
+                        "Web Inspector disconnected during page discovery."
+                    )
+                self.changed.clear()
+                await self.changed.wait()
+            return [
+                ApplicationPage(app, page)
+                for key, app in self.connected_application.items()
+                for page in self.application_pages[key].values()
+            ]
+
+    return Inspector(lockdown=lockdown)
+
+
 @contextlib.asynccontextmanager
 async def inspector_session(lockdown: Any, bundle: str):
     """One inspector session on the bundle's page; the caller holds the inspector lock."""
-    from pymobiledevice3.services.webinspector import WebinspectorService
 
-    inspector = WebinspectorService(lockdown=lockdown)
+    inspector = _inspector(lockdown=lockdown)
     await bounded(inspector.connect(), "Web Inspector")
     session = None
     try:
@@ -246,7 +283,7 @@ async def inspector_session(lockdown: Any, bundle: str):
 
 
 async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
-    pages = await inspector.get_open_application_pages(timeout=3)
+    pages = await inspector.pages()
     target = next((page for page in pages if page_matches_bundle(page, bundle)), None)
     if target is None:
         raise DeviceError(
@@ -259,20 +296,23 @@ async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
     return target, session
 
 
-# ---------- robust async-aware eval (base64 chunk + stash-and-poll) ----------
-async def ev(session: Any, expr: str, eval_timeout: float = EVAL_TIMEOUT) -> Any:
+# ---------- robust async-aware eval (stash-and-poll) ----------
+async def ev(session: Any, expr: str, eval_timeout: float | None = None) -> Any:
     """Evaluate JS against the page, awaiting promises and surviving WebKit quirks.
 
     The bundled pymobiledevice3 throws ``KeyError: 'preview'`` on a JS ``null``
-    and does not reliably await promises, so the expression is base64-chunked
-    onto the page, wrapped in an async runner, and the JSON-stringified result is
+    and does not reliably await promises, so the expression is wrapped
+    in an async runner, and the JSON-stringified result is
     stashed on ``window.__omd_r`` and polled. This handles both bare expressions
     and multi-statement probe files (they are wrapped in ``return await (...)``).
     """
+    eval_timeout = timeout_seconds(eval_timeout)
     try:
         async with asyncio.timeout(eval_timeout):
             return await _evaluate(session, expr)
     except TimeoutError as exc:
+        if eval_timeout is None:
+            raise
         raise TimeoutError(
             f"eval timed out after {eval_timeout}s: {expr[:120]}"
         ) from exc
@@ -282,15 +322,8 @@ async def _evaluate(session: Any, expr: str) -> Any:
     async def evaluate(expression: str) -> Any:
         return await session.runtime_evaluate(expression, return_by_value=True)
 
-    encoded = base64.b64encode(expr.encode("utf-8")).decode("ascii")
-    await evaluate(f"window.{SOURCE_TOKEN}='';0")
-    for index in range(0, len(encoded), EVAL_CHUNK_SIZE):
-        chunk = encoded[index : index + EVAL_CHUNK_SIZE]
-        await evaluate(f"window.{SOURCE_TOKEN}+={js(chunk)};0")
-
     kickoff = (
-        f"(()=>{{const __bytes=Uint8Array.from(atob(window.{SOURCE_TOKEN}),c=>c.charCodeAt(0));"
-        f"const __source=new TextDecoder('utf-8').decode(__bytes);"
+        f"(()=>{{const __source={js(expr)};"
         f"window.{RESULT_TOKEN}=undefined;"
         f"const __fmt=e=>String(e&&e.message?e.message+'\\n'+(e.stack||''):(e&&e.stack)||e);"
         f"(async()=>{{try{{const __runner=new Function('return (async()=>{{return await ('+__source+');}})()');"
@@ -371,13 +404,13 @@ class IOSPage:
         self,
         expr: str,
         *,
-        eval_timeout: float = EVAL_TIMEOUT,
+        eval_timeout: float | None = None,
         await_promise: bool = True,
     ) -> Any:
         return await ev(self.session, expr, eval_timeout=eval_timeout)
 
     async def probe(
-        self, expr: str, *, eval_timeout: float, console: list[dict[str, Any]]
+        self, expr: str, *, eval_timeout: float | None, console: list[dict[str, Any]]
     ) -> Any:
         first = len(self.events)
         try:
@@ -648,14 +681,13 @@ async def provision_scratch_vault(
 
 # ---------- commands ----------
 async def cmd_pages(device: IOSDevice, args: argparse.Namespace) -> int:
-    from pymobiledevice3.services.webinspector import WebinspectorService
 
     async with device.connect():
-        inspector = WebinspectorService(lockdown=device.lockdown)
+        inspector = _inspector(lockdown=device.lockdown)
         await bounded(inspector.connect(), "Web Inspector")
         try:
             async with inspector:
-                pages = await inspector.get_open_application_pages(timeout=3)
+                pages = await bounded(inspector.pages(), "Web Inspector")
         finally:
             await inspector.close()
     if args.json:

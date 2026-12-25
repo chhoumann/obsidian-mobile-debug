@@ -520,6 +520,7 @@ def test_verify_cdp_runtime_retries_startup_target_replacement(monkeypatch, tmp_
     )
 
     async def fake_ev(_port, _expr, **_kwargs):
+        assert _kwargs["eval_timeout"] is None
         return 2
 
     def fake_adb_text(_adb, _serial, *args, **_kwargs):
@@ -531,7 +532,9 @@ def test_verify_cdp_runtime_retries_startup_target_replacement(monkeypatch, tmp_
             return "healthy"
         raise AssertionError(args)
 
-    monkeypatch.setattr(android, "discover_page_ws", lambda _port: next(targets))
+    monkeypatch.setattr(
+        android, "discover_page_ws", lambda _port, timeout: next(targets)
+    )
     monkeypatch.setattr(android, "ev", fake_ev)
     monkeypatch.setattr(android_setup, "_adb_text", fake_adb_text)
     monkeypatch.setattr(
@@ -813,3 +816,51 @@ def test_default_sdk_root_follows_the_omd_state_dir(monkeypatch, tmp_path):
         android_setup.default_sdk_root({}, state_dir=tmp_path / "explicit")
         == tmp_path / "explicit/android-sdk"
     )
+
+
+@pytest.mark.parametrize("port", [0, 1, 80, 443, 1023, 65535, 65536])
+def test_adb_port_uses_tcp_range(port):
+    from obsidian_mobile_debug.cli import build_parser
+
+    args = build_parser().parse_args(["android", "setup", "--adb-port", str(port)])
+    if 1 <= port <= 65535:
+        assert android_setup.config_from_args(args).adb_port == port
+    else:
+        with pytest.raises(android_setup.SetupError, match="adb-port"):
+            android_setup.config_from_args(args)
+
+
+def test_software_boot_leaves_service_timeouts_alone(monkeypatch, tmp_path):
+    calls = []
+
+    def adb_text(_adb, _serial, *args, **kwargs):
+        calls.append((args, kwargs.get("timeout")))
+        return "device"
+
+    monkeypatch.setattr(android_setup, "_adb_text", adb_text)
+    cfg = config(tmp_path, adb_timeout=None, timeout_multiplier=None)
+    android_setup.bootstrap_software_emulator(cfg, Path("adb"))
+    assert calls == [(("get-state",), None), (("root",), None), (("get-state",), None)]
+
+
+def test_adb_retries_share_the_supplied_budget(monkeypatch):
+    from obsidian_mobile_debug import timeouts
+
+    now = 0.0
+    budgets = []
+
+    def sleep(seconds):
+        nonlocal now
+        now += seconds
+
+    def offline(*args, **kwargs):
+        budgets.append(kwargs["timeout"])
+        return "offline"
+
+    monkeypatch.setattr(timeouts, "monotonic", lambda: now)
+    monkeypatch.setattr(android_setup.time, "sleep", sleep)
+    monkeypatch.setattr(android_setup, "_adb_text", offline)
+    with pytest.raises(android_setup.SetupError, match="did not become available"):
+        android_setup.wait_for_adb(Path("adb"), "emulator", 12)
+    assert budgets == [12, 7, 2]
+    assert now == 12

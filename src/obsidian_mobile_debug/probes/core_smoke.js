@@ -29,6 +29,6 @@
 		obsidianApiVersion: apiVersionValue,
 		installedPluginCount: installed.length,
 		enabledPluginCount: enabled.length,
-		enabledPlugins: enabled.slice(0, 50),
+		enabledPlugins: enabled,
 	};
 })()

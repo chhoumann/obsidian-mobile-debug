@@ -13,6 +13,7 @@ from fake_phone import FakeAndroid, FakePhone, outcome
 from obsidian_mobile_debug import android, verify
 from obsidian_mobile_debug.cli import build_parser, main
 from obsidian_mobile_debug.errors import DeviceError
+from obsidian_mobile_debug.timeouts import Deadline
 
 
 def window(package, display=0):
@@ -126,14 +127,14 @@ def test_screenshot_waits_out_blank_transition_frames(tmp_path):
 
 
 def test_a_page_that_stays_blank_is_an_error(monkeypatch, tmp_path):
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     with pytest.raises(DeviceError, match="a blank frame"):
         Screen(frames=[frame()]).screenshot(tmp_path / "shot.png")
     assert not (tmp_path / "shot.png").exists()
 
 
 def test_another_app_on_screen_is_never_captured(monkeypatch, tmp_path):
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     with pytest.raises(DeviceError, match=r"com\.bank.*\n.*open Obsidian"):
         Screen(shown=[OTHER_APP], disposable=False).screenshot(tmp_path / "shot.png")
     assert not (tmp_path / "shot.png").exists()
@@ -162,7 +163,7 @@ def test_a_frame_that_may_show_another_app_is_discarded(tmp_path, before, after)
 
 
 def test_split_screen_is_an_error_that_names_the_other_app(monkeypatch, tmp_path):
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     screen = Screen(shown=[OBSIDIAN + window("com.bank")])
     with pytest.raises(DeviceError, match=r"com\.bank"):
         screen.screenshot(tmp_path / "shot.png")
@@ -170,7 +171,7 @@ def test_split_screen_is_an_error_that_names_the_other_app(monkeypatch, tmp_path
 
 
 def test_a_personal_device_is_never_tapped(monkeypatch, tmp_path):
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     screen = Screen(shown=[STALLED], disposable=False)
     with pytest.raises(DeviceError) as excinfo:
         screen.screenshot(tmp_path / "shot.png")
@@ -194,7 +195,7 @@ def test_only_the_throwaway_emulators_own_commands_may_tap(monkeypatch, tmp_path
 
 def test_screenshot_reports_a_path_it_cannot_write(monkeypatch, tmp_path, capsys):
     FakeAdb(tmp_path, monkeypatch)
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     (tmp_path / "README.md").touch()
     path = tmp_path / "README.md/shot.png"
     assert main(["android", "screenshot", "--json", str(path)]) == 1
@@ -234,7 +235,7 @@ def test_a_dialog_about_another_app_is_closed(tmp_path, dialog, button):
 
 @pytest.mark.parametrize("kind", ["Error", "Not Responding"])
 def test_a_dialog_about_obsidian_is_a_finding(monkeypatch, tmp_path, kind):
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     title = f"Application {kind}: md.obsidian"
     screen = Screen(shown=[focused(title) + window("md.obsidian")])
     with pytest.raises(DeviceError, match=title):
@@ -243,7 +244,7 @@ def test_a_dialog_about_obsidian_is_a_finding(monkeypatch, tmp_path, kind):
 
 
 def test_advice_for_a_throwaway_emulator_fits_one(monkeypatch, tmp_path):
-    monkeypatch.setattr(android, "SCREEN_TIMEOUT", 0)
+    monkeypatch.setattr(android, "Deadline", lambda: Deadline(0))
     with pytest.raises(DeviceError) as excinfo:
         Screen(shown=[OTHER_APP]).screenshot(tmp_path / "shot.png")
     assert "Unlock the device" not in str(excinfo.value)

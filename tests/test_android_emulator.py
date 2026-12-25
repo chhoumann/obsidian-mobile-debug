@@ -25,6 +25,7 @@ from fake_sdk import FakeSdk, alive
 
 from obsidian_mobile_debug import android_emulator, android_sdk, device
 from obsidian_mobile_debug.cli import main
+from obsidian_mobile_debug.timeouts import Deadline
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +57,7 @@ def sdk(tmp_path, monkeypatch):
 
 @pytest.fixture
 def obsidian(monkeypatch):
-    monkeypatch.setattr(device, "VAULT_SWITCH_TIMEOUT", 10.0)
+    monkeypatch.setattr(device, "Deadline", lambda: Deadline(10.0))
     phone = FakePhone(None, set(), plugins=("demo-plugin",))
     with cdp_server(phone.ev) as port:
         monkeypatch.setenv("OMD_FAKE_CDP_PORT", str(port))
@@ -454,7 +455,7 @@ def test_no_adb_command_runs_before_this_run_has_its_own_server(sdk, tmp_path, c
 
 def test_a_port_taken_by_another_adb_server_is_left_alone(sdk, monkeypatch, capsys):
     monkeypatch.setattr(android_emulator, "STOP_TIMEOUT", 1.0)
-    monkeypatch.setattr(device, "VAULT_SWITCH_TIMEOUT", 1.0)
+    monkeypatch.setattr(device, "Deadline", lambda: Deadline(1.0))
     with contextlib.closing(socket.create_server(("127.0.0.1", 0))) as other:
         port = other.getsockname()[1]
         monkeypatch.setattr(android_emulator, "_free_port", lambda: port)

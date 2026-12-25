@@ -250,7 +250,7 @@ def test_bounded_afc_fails_a_wedged_request(monkeypatch):
             await asyncio.sleep(10)
             yield path, [], []
 
-    monkeypatch.setattr(ios, "TRANSPORT_TIMEOUT", 0.01)
+    monkeypatch.setattr(ios, "timeout_seconds", lambda: 0.01)
     afc = ios.BoundedAFC(Wedged())
     with pytest.raises(DeviceError, match="AFC get_file_contents got no reply"):
         asyncio.run(afc.get_file_contents("/Documents/x"))
@@ -300,3 +300,75 @@ def test_ios_device_selection_refuses_to_guess(monkeypatch):
     args = build_parser().parse_args(["ios", "pages"])
     assert asyncio.run(ios.open_device(args)).id == "AAA"
     assert connected == ["BBB", "AAA"]
+
+
+def test_large_expression_sent_in_one_inspector_request():
+    import asyncio
+
+    requests = []
+    expr = json.dumps("📱 ' \\ " * 2048, ensure_ascii=False)
+
+    class Inspector:
+        async def runtime_evaluate(self, expression, return_by_value):
+            requests.append(expression)
+            if expression.startswith("JSON.stringify"):
+                return '{"ok":"42"}'
+
+    assert asyncio.run(ios.ev(Inspector(), expr)) == 42
+    kickoff, poll = requests
+    assert json.dumps(expr) in kickoff
+    assert poll.startswith("JSON.stringify")
+
+
+def test_page_discovery_waits_for_listings_and_handles_empty_reply(monkeypatch):
+    import asyncio
+    import sys
+    import types
+
+    class Inspector:
+        def __init__(self, lockdown):
+            self._recv_task = asyncio.create_task(asyncio.Event().wait())
+            self.connected_application = {}
+            self.application_pages = {}
+
+        async def _get_connected_applications(self):
+            pass
+
+        async def _handle_recv(self, plist):
+            if "apps" in plist:
+                self.connected_application = plist["apps"]
+            else:
+                self.application_pages.update(plist["pages"])
+
+    module = types.ModuleType("pymobiledevice3.services.webinspector")
+    monkeypatch.setattr(module, "WebinspectorService", Inspector, raising=False)
+    monkeypatch.setattr(
+        module, "ApplicationPage", lambda app, page: (app, page), raising=False
+    )
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    async def run():
+        for apps in [{}, {"a": "Obsidian", "b": "Other"}]:
+            inspector = ios._inspector(None)
+            result = asyncio.create_task(inspector.pages())
+            await asyncio.sleep(0)
+            assert not result.done()
+            await inspector._handle_recv(
+                {"__selector": "_rpc_reportConnectedApplicationList:", "apps": apps}
+            )
+            if apps:
+                await inspector._handle_recv(
+                    {"__selector": "_rpc_applicationSentListing:", "pages": {"b": {}}}
+                )
+                await asyncio.sleep(0)
+                assert not result.done()
+                await inspector._handle_recv(
+                    {
+                        "__selector": "_rpc_applicationSentListing:",
+                        "pages": {"a": {1: "Vault"}},
+                    }
+                )
+            assert await result == ([("Obsidian", "Vault")] if apps else [])
+            inspector._recv_task.cancel()
+
+    asyncio.run(run())

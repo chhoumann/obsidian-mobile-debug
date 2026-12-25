@@ -12,7 +12,7 @@ port, ``Runtime.evaluate`` does everything. ``AndroidDevice`` owns:
   concurrent runs never share or tear down each other's port,
 - ONE shared CDP ``ev()`` (awaitPromise) used by every subcommand.
 
-adb is invoked as a subprocess bounded by ``ADB_TIMEOUT``; websockets is
+adb is invoked as a subprocess; websockets is
 imported lazily. Neither is touched during argument parsing, so ``--help``
 works without a device. Broad ``except`` blocks re-raise ``DeviceError`` with
 a concrete next step on purpose: adb/CDP errors are opaque and the hint is the
@@ -55,9 +55,7 @@ from .commands import (
     require_verified,
 )
 from .device import (
-    EVAL_TIMEOUT,
     NO_VAULT_MESSAGE,
-    VAULT_SWITCH_TIMEOUT,
     choose_device,
     guard_real_vault,
     in_vault,
@@ -70,12 +68,9 @@ from .device import (
 from .errors import DeviceError, OmdError
 from .paths import user_path
 from .provision import validate_segment
+from .timeouts import Deadline, timeout_seconds
 
 ALL_FILES_ACCESS_OP = "MANAGE_EXTERNAL_STORAGE"
-# Matches android_setup's per-command adb bound: a shell command, forward, or
-# push of a plugin bundle finishes in seconds on a live transport, so two
-# minutes only trips when adb or the device transport is wedged.
-ADB_TIMEOUT = 120.0
 DEVICE_HINT = (
     "Start an emulator (`omd android setup`) or connect a device with USB "
     "debugging enabled, then check `adb devices`."
@@ -97,8 +92,6 @@ CAPTURE_COMMAND = (
     f"{SHOWN_COMMAND}; echo {FRAME_MARK.decode().strip()}; "
     f"screencap | gzip -1; {SHOWN_COMMAND}"
 )
-# As long as a vault switch may take: until it settles, frames can be blank.
-SCREEN_TIMEOUT = VAULT_SWITCH_TIMEOUT
 # Names the serial of the throwaway emulator a command runs on.
 THROWAWAY_ENV = "OMD_THROWAWAY_DEVICE"
 
@@ -205,7 +198,7 @@ def encode_png(width: int, height: int, rgba: bytes) -> bytes:
 
 # ---------- adb ----------
 @contextlib.contextmanager
-def _adb_errors(args: list[str], timeout: float) -> Generator[None]:
+def _adb_errors(args: list[str]) -> Generator[None]:
     """Name the fix when adb is missing, hangs or refuses a command."""
     command = " ".join(args)
     try:
@@ -221,7 +214,7 @@ def _adb_errors(args: list[str], timeout: float) -> Generator[None]:
         raise DeviceError(cannot_run(adb_bin(), exc)) from exc
     except subprocess.TimeoutExpired as exc:
         raise DeviceError(
-            f"adb {command} did not finish within {timeout:.0f}s; the device transport "
+            f"adb {command} did not finish within {exc.timeout:.0f}s; the device transport "
             "may be wedged (try `adb reconnect`)."
         ) from exc
     except subprocess.CalledProcessError as exc:
@@ -230,9 +223,10 @@ def _adb_errors(args: list[str], timeout: float) -> Generator[None]:
 
 
 def run_adb(
-    args: list[str], *, check: bool = True, timeout: float = ADB_TIMEOUT
+    args: list[str], *, check: bool = True, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
-    with _adb_errors(args, timeout):
+    timeout = timeout_seconds(timeout)
+    with _adb_errors(args):
         return subprocess.run(
             [adb_bin(), *args],
             check=check,
@@ -260,7 +254,7 @@ def open_device(args: argparse.Namespace) -> AndroidDevice:
     )
 
 
-def cdp_targets(port: int, timeout: float = EVAL_TIMEOUT) -> list[dict[str, Any]]:
+def cdp_targets(port: int, timeout: float | None = None) -> list[dict[str, Any]]:
     """Every DevTools target of the app.
 
     The WebView answers from the app's UI thread, so a busy page delays this as
@@ -271,7 +265,11 @@ def cdp_targets(port: int, timeout: float = EVAL_TIMEOUT) -> list[dict[str, Any]
     # CDP is an adb-forwarded loopback port, never reachable via a proxy.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        return json.load(opener.open(f"http://localhost:{port}/json", timeout=timeout))
+        return json.load(
+            opener.open(
+                f"http://localhost:{port}/json", timeout=timeout_seconds(timeout)
+            )
+        )
     except Exception as exc:
         raise DeviceError(
             f"Could not read the CDP target list on localhost:{port}: {exc}\n"
@@ -348,40 +346,43 @@ def select_obsidian_page(targets: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
-def discover_page_ws(port: int, timeout: float = EVAL_TIMEOUT) -> tuple[str, str]:
+def discover_page_ws(port: int, timeout: float | None = None) -> tuple[str, str]:
     page = select_obsidian_page(cdp_targets(port, timeout))
     return page["webSocketDebuggerUrl"], page["url"]
 
 
 # ---------- shared CDP eval ----------
-def _cdp_connect(ws_url: str, timeout: float = EVAL_TIMEOUT) -> Any:
+def _cdp_connect(ws_url: str, timeout: float | None = None) -> Any:
     from websockets.asyncio.client import connect
 
     # Same loopback port as cdp_targets: never via a proxy.
-    return connect(ws_url, max_size=None, open_timeout=timeout, proxy=None)
+    return connect(
+        ws_url, max_size=None, open_timeout=timeout_seconds(timeout), proxy=None
+    )
 
 
 async def ev(
     port: int,
     expr: str,
     *,
-    eval_timeout: float = EVAL_TIMEOUT,
+    eval_timeout: float | None = None,
     await_promise: bool = True,
 ) -> Any:
-    ws_url, _url = discover_page_ws(port, eval_timeout)
-    async with _cdp_connect(ws_url, eval_timeout) as ws:
-        return await _evaluate(ws, expr, eval_timeout, await_promise)
+    deadline = Deadline(eval_timeout)
+    ws_url, _url = discover_page_ws(port, deadline.remaining())
+    async with _cdp_connect(ws_url, deadline.remaining()) as ws:
+        return await _evaluate(ws, expr, deadline, await_promise)
 
 
 async def _evaluate(
     ws: Any,
     expr: str,
-    eval_timeout: float,
+    deadline: Deadline,
     await_promise: bool,
     events: list[dict[str, Any]] | None = None,
 ) -> Any:
     try:
-        async with asyncio.timeout(eval_timeout):
+        async with asyncio.timeout(deadline.remaining()):
             if events is not None:
                 await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
                 await _receive(ws, 1, events)
@@ -403,8 +404,10 @@ async def _evaluate(
             )
             result = await _receive(ws, request_id, events)
     except TimeoutError as exc:
+        if deadline.seconds is None:
+            raise
         raise TimeoutError(
-            f"eval timed out after {eval_timeout}s: {expr[:120]}"
+            f"eval timed out after {deadline.seconds}s: {expr[:120]}"
         ) from exc
     if "exceptionDetails" in result:
         exc = result["exceptionDetails"]
@@ -480,7 +483,7 @@ async def ev_with_console(
     port: int,
     expr: str,
     *,
-    eval_timeout: float = EVAL_TIMEOUT,
+    eval_timeout: float | None = None,
     drain_seconds: float = 1.0,
     events: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
@@ -496,9 +499,10 @@ async def ev_with_console(
     the raised exception.
     """
     events = events if events is not None else []
-    ws_url, _url = discover_page_ws(port, eval_timeout)
-    async with _cdp_connect(ws_url, eval_timeout) as ws:
-        value = await _evaluate(ws, expr, eval_timeout, True, events)
+    deadline = Deadline(eval_timeout)
+    ws_url, _url = discover_page_ws(port, deadline.remaining())
+    async with _cdp_connect(ws_url, deadline.remaining()) as ws:
+        value = await _evaluate(ws, expr, deadline, True, events)
         if drain_seconds:
             with contextlib.suppress(TimeoutError):
                 async with asyncio.timeout(drain_seconds):
@@ -516,7 +520,7 @@ class AndroidPage:
         self,
         expr: str,
         *,
-        eval_timeout: float = EVAL_TIMEOUT,
+        eval_timeout: float | None = None,
         await_promise: bool = True,
     ) -> Any:
         return await ev(
@@ -524,7 +528,7 @@ class AndroidPage:
         )
 
     async def probe(
-        self, expr: str, *, eval_timeout: float, console: list[dict[str, Any]]
+        self, expr: str, *, eval_timeout: float | None, console: list[dict[str, Any]]
     ) -> Any:
         value, _events = await ev_with_console(
             self.port, expr, eval_timeout=eval_timeout, events=console
@@ -617,9 +621,10 @@ class AndroidDevice:
     def adb_bytes(self, command: list[str]) -> bytes:
         """Raw stdout of ``adb exec-out``, which never rewrites line endings."""
         args = ["-s", self.serial, "exec-out", *command]
-        with _adb_errors(args, ADB_TIMEOUT):
+        timeout = timeout_seconds()
+        with _adb_errors(args):
             return subprocess.run(
-                [adb_bin(), *args], check=True, capture_output=True, timeout=ADB_TIMEOUT
+                [adb_bin(), *args], check=True, capture_output=True, timeout=timeout
             ).stdout
 
     def adb_out(self, args: list[str], *, check: bool = True) -> str:
@@ -861,12 +866,12 @@ class AndroidDevice:
 
     def _until(self, attempt: Callable[[], Any]) -> Any:
         """The first result of ``attempt`` that is not a reason to try again."""
-        deadline = time.monotonic() + SCREEN_TIMEOUT
+        deadline = Deadline()
         while isinstance(result := attempt(), str):
-            if time.monotonic() > deadline:
+            if deadline.expired():
                 raise DeviceError(
                     f"Obsidian was not alone on screen on {self.serial} within "
-                    f"{SCREEN_TIMEOUT:.0f}s; the screen has {result}.\n"
+                    f"{deadline.seconds}s; the screen has {result}.\n"
                     + (
                         "The machine may be overloaded; retry when it is less busy."
                         if self.disposable
@@ -875,7 +880,7 @@ class AndroidDevice:
                         f"-n {self.bundle}/.MainActivity"
                     )
                 )
-            time.sleep(0.5)
+            time.sleep(deadline.delay(0.5))
         return result
 
     async def provision_vault(

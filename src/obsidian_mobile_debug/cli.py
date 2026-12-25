@@ -41,6 +41,11 @@ def _common_parent() -> argparse.ArgumentParser:
         default=DEFAULT_BUNDLE,
         help=f"app bundle id / android package (default: {DEFAULT_BUNDLE})",
     )
+    parent.add_argument(
+        "--timeout",
+        type=float,
+        help="seconds per device operation or wait (default: no limit)",
+    )
     return parent
 
 
@@ -62,9 +67,6 @@ def _add_eval_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--probe",
         help="path to a .js probe file, or the name of a bundled probe (e.g. core_smoke)",
-    )
-    parser.add_argument(
-        "--timeout", type=float, default=120.0, help="evaluation timeout in seconds"
     )
 
 
@@ -167,7 +169,6 @@ def _add_verify_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--probe-timeout",
         type=float,
-        default=120.0,
         help="per-probe evaluation timeout in seconds",
     )
     parser.add_argument(
@@ -398,14 +399,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--adb-timeout",
         type=float,
-        default=1200,
-        help="seconds to wait for the initial ADB connection (default: 1200)",
+        help="seconds to wait for the initial ADB connection",
     )
     p.add_argument(
         "--boot-timeout",
         type=float,
-        default=2400,
-        help="seconds to wait for a stable Android boot (default: 2400)",
+        help="seconds to wait for a stable Android boot",
     )
     p.add_argument(
         "--console-port",
@@ -427,8 +426,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--timeout-multiplier",
         type=int,
-        default=50,
-        help="Android service timeout multiplier for software emulation (default: 50)",
+        help="Android service timeout multiplier for software emulation",
     )
     p.add_argument(
         "--signer-sha256",
@@ -583,8 +581,10 @@ opens your shell. Exits with the command's exit code.""",
 
 def main(argv: list[str] | None = None) -> int:
     from .errors import OmdError
+    from .timeouts import operation_timeout
 
     args = build_parser().parse_args(argv)
+    token = operation_timeout.set(getattr(args, "timeout", None))
     try:
         if args.platform == "ios":
             from . import ios
@@ -601,6 +601,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except KeyboardInterrupt:
         return 130
+    finally:
+        operation_timeout.reset(token)
 
 
 if __name__ == "__main__":

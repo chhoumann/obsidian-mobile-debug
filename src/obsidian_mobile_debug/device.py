@@ -15,7 +15,6 @@ import argparse
 import asyncio
 import json
 import os
-import time
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import UTC, datetime
@@ -25,16 +24,8 @@ from websockets.exceptions import WebSocketException
 
 from . import provision as prov
 from .errors import DeviceError, OmdError
+from .timeouts import Deadline
 
-# One evaluation may include a plugin's onload (enable) or a whole probe; this
-# matches the CLI's default --timeout for eval and probes.
-EVAL_TIMEOUT = 120.0
-# Reading two globals and a localStorage key answers immediately on a live
-# page; a page that has not replied in 10s is reloading or wedged.
-STATE_TIMEOUT = 10.0
-# Obsidian's vault switch is a full page reload plus vault indexing; scratch
-# and typical test vaults finish well inside this on the slowest devices seen.
-VAULT_SWITCH_TIMEOUT = 90.0
 RECONNECT_POLL_SECONDS = 2.0
 
 # What a page read raises while Obsidian reloads: retried until the deadline.
@@ -72,14 +63,14 @@ class Page(Protocol):
         self,
         expr: str,
         *,
-        eval_timeout: float = EVAL_TIMEOUT,
+        eval_timeout: float | None = None,
         await_promise: bool = True,
     ) -> Any:
         """Evaluate JS; raise RuntimeError on a JS exception, TimeoutError on timeout."""
         ...
 
     async def probe(
-        self, expr: str, *, eval_timeout: float, console: list[dict[str, Any]]
+        self, expr: str, *, eval_timeout: float | None, console: list[dict[str, Any]]
     ) -> Any:
         """Evaluate JS, appending console events seen meanwhile - even when it raises."""
         ...
@@ -230,13 +221,15 @@ def guard_real_vault(
 
 
 # ---------- vault state across reloads ----------
-async def read_vault_state(device: Device, page: Page) -> dict[str, Any] | None:
+async def read_vault_state(
+    device: Device, page: Page, *, eval_timeout: float | None = None
+) -> dict[str, Any] | None:
     """Identity of the open vault, or None while Obsidian is still starting.
 
     Once Obsidian settles with no vault open, a leftover selection is one it
     could not open, so the identity records no path.
     """
-    state = await page.eval(VAULT_STATE_JS, eval_timeout=STATE_TIMEOUT) or {}
+    state = await page.eval(VAULT_STATE_JS, eval_timeout=eval_timeout) or {}
     if not state.get("settled"):
         return None
     name = state.get("name")
@@ -262,13 +255,15 @@ async def in_vault(
     raised by ``body`` itself propagate - only pre-match failures are retried.
     The caller must hold ``device.connect()``.
     """
-    deadline = time.monotonic() + VAULT_SWITCH_TIMEOUT
+    deadline = Deadline()
     last_attempt = ""
     while True:
         matched = False
         try:
             async with device.page(console=console) as page:
-                identity = await read_vault_state(device, page)
+                identity = await read_vault_state(
+                    device, page, eval_timeout=deadline.remaining()
+                )
                 if identity is None:
                     last_attempt = "Obsidian is starting"
                 elif expected is ANY_VAULT or identity["vaultName"] == expected:
@@ -280,7 +275,7 @@ async def in_vault(
             if matched:
                 raise
             last_attempt = str(exc) or type(exc).__name__
-        if time.monotonic() > deadline:
+        if deadline.expired():
             if expected is ANY_VAULT:
                 target = "Obsidian did not finish starting"
             elif expected is None:
@@ -288,11 +283,11 @@ async def in_vault(
             else:
                 target = f"Vault {expected!r} did not open"
             raise DeviceError(
-                f"{target} within {VAULT_SWITCH_TIMEOUT:.0f}s.\n"
+                f"{target} within {deadline.seconds}s.\n"
                 f"Last attempt: {last_attempt}\n"
                 "The app may be showing onboarding or the vault chooser - check the device screen."
             )
-        await asyncio.sleep(RECONNECT_POLL_SECONDS)
+        await asyncio.sleep(deadline.delay(RECONNECT_POLL_SECONDS))
 
 
 async def _identity(_page: Page, identity: dict[str, Any]) -> dict[str, Any]:
