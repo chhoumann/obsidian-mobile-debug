@@ -293,7 +293,7 @@ Run each as `omd ios <command>` or `omd android <command>`, and add `--help` to 
 
 | Command | Platform | What it does |
 |---|---|---|
-| `pages` | Both | List the pages `omd` can connect to. |
+| `pages` | Both | List the pages `omd` can connect to, and the one it uses. |
 | `diagnose [--plugin <id>]` | Both | Report the open vault, Obsidian API version and plugin counts, plus one plugin's state. |
 | `eval "<js>"` or `eval --probe <file\|name>` | Both | Run JavaScript in Obsidian and print the result. |
 | `verify --plugin <id> --repo <path>` | Both | Test a build in a scratch vault, then switch back. |
