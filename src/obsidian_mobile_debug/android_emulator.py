@@ -62,6 +62,7 @@ CONSOLE_PORTS = range(5586, 5683, 2)
 # The slowest accelerated cold boot measured was 262s, on a host with several
 # times more runnable processes than cores.
 BOOT_TIMEOUT = 600.0
+BOOT_POLL_SECONDS = 2.0
 # The emulator exits within seconds of SIGTERM; its disk is about to be deleted,
 # so killing it after that loses nothing.
 STOP_TIMEOUT = 30.0
@@ -286,7 +287,7 @@ def _wait_for_boot(
                 f"boot completed: {state['bootCompleted'] or 'no'}).\n"
                 "The machine may be overloaded; retry when it is less busy."
             )
-        time.sleep(2)
+        time.sleep(BOOT_POLL_SECONDS)
 
 
 def _spawn(

@@ -43,10 +43,14 @@ def sdk(tmp_path, monkeypatch):
     monkeypatch.setattr(android_sdk, "KVM", kvm)
     monkeypatch.setenv("OMD_ANDROID_STATE_DIR", str(tmp_path / "state"))
     # Port locks live in the state directory, so test runs cannot see each other's.
-    ports = android_emulator.CONSOLE_PORTS
+    # Workers of one run share the ports out; separate runs pick at random.
+    worker = int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:])
+    workers = int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1"))
+    ports = android_emulator.CONSOLE_PORTS[worker::workers]
     monkeypatch.setattr(
         android_emulator, "CONSOLE_PORTS", random.sample(ports, len(ports))
     )
+    monkeypatch.setattr(android_emulator, "BOOT_POLL_SECONDS", 0.05)
     # A developer's own adb setup, none of which may reach the emulator.
     monkeypatch.setenv("ANDROID_ADB_SERVER_PORT", "5037")
     monkeypatch.setenv("ADB_SERVER_SOCKET", "tcp:5037")
@@ -290,8 +294,10 @@ class Terminal:
         self.primary, secondary = pty.openpty()
         termios.tcsetwinsize(secondary, size)
         code = (
-            "import pathlib, sys; from obsidian_mobile_debug import android_sdk, cli; "
+            "import pathlib, sys; "
+            "from obsidian_mobile_debug import android_emulator, android_sdk, cli; "
             f"android_sdk.KVM = pathlib.Path({str(android_sdk.KVM)!r}); "
+            f"android_emulator.CONSOLE_PORTS = {android_emulator.CONSOLE_PORTS!r}; "
             "sys.exit(cli.main(sys.argv[1:]))"
         )
         argv = [sys.executable, "-c", code, "android", "emulator", *sdk.flags]
