@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rep: [ab1, ab2, ab3, profile]
+        rep: [ab1, ab2, ab3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -20,11 +20,10 @@ jobs:
           version: "0.13.13"
           python-version: "3.14"
           save-cache: false
-      - run: uv sync --locked
-      - if: matrix.rep != 'profile'
-        run: |
-          for n in 3 8 3 8; do echo "RESULT n=$n $(uv run --locked pytest -q -n $n --dist worksteal | tail -1)"; done
-      - if: matrix.rep == 'profile'
-        run: |
-          PYTHONPATH=tests uv run --locked pytest -q -p sleepprof --durations=15 tests/test_android_emulator.py | sed 's/^/RESULT /'
-          uv run --locked pytest -q --durations=12 --ignore tests/test_android_emulator.py | sed 's/^/RESULT /'
+      - run: |
+          uv venv -q brew && UV_PROJECT_ENVIRONMENT=brew uv sync -q --locked
+          s=$(date +%s); uv python install -q --managed-python 3.14; echo "RESULT install $(( $(date +%s) - s ))s"
+          uv venv -q --managed-python own && UV_PROJECT_ENVIRONMENT=own uv sync -q --locked --managed-python
+          for v in brew own brew own; do
+            echo "RESULT $v $($v/bin/python -c 'import sys; print(sys.base_prefix)') $($v/bin/python -m pytest -q -n 8 --dist worksteal | tail -1)"
+          done
