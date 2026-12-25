@@ -79,14 +79,14 @@ wheels = [
 
 [[package]]
 name = "apple-symbols"
-version = "0.0.5"
+version = "0.0.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bytestruct" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5a/a7/8cc9c036e590f155ef172370f12c6c8551d74b8994f7011328814d245686/apple_symbols-0.0.5.tar.gz", hash = "sha256:0e20c181de82bc80d6cc712a1138475f9454087b63ecc1cb731fe303dd9b16b0", size = 33896, upload-time = "2026-11-29T08:31:18.839Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4f/88/5437ca0054e37d1f18b025c88dbd3450b311879b947fbce0d27d9fdbc02c/apple_symbols-0.0.6.tar.gz", hash = "sha256:00b50edce09645535cec975b311567513797ecaaad992fdcbd3a239cb6b538c6", size = 41223, upload-time = "2026-12-14T07:27:09.422Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ed/ab/187c7616058b6f1f03fd45095bb6f0b06093c8fbf36d0ab9b0526375b5b7/apple_symbols-0.0.5-py3-none-any.whl", hash = "sha256:2cb80022e7e296b48252560925216334dc3b19f3909698cbd053ffd6a2e85801", size = 26771, upload-time = "2026-11-29T08:31:17.877Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/db/76cdf6bb683cce8c6e314d74255faa973edea4f2c506bbe787e977be303d/apple_symbols-0.0.6-py3-none-any.whl", hash = "sha256:3f2ad32f689454a863632a5ee7730b3d6225ce8677d1ef49f4fd95c84cc6fa0f", size = 34282, upload-time = "2026-12-14T07:27:08.222Z" },
 ]
 
 [package.optional-dependencies]
@@ -1334,7 +1334,7 @@ wheels = [
 
 [[package]]
 name = "pycrashreport"
-version = "2.11.0"
+version = "2.13.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apple-symbols", extra = ["remote"] },
@@ -1342,9 +1342,9 @@ dependencies = [
     { name = "symbolicator-server" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/13/57/d1a37d71189f663ac8903cafdf735fd241ce32c0ced0d326159145556e23/pycrashreport-2.11.0.tar.gz", hash = "sha256:fc3ae4428c96520c9688f0cdd2c672ac04c6a5b99e09d79b49265263c322d294", size = 116779, upload-time = "2026-12-06T06:24:45.142Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/49/12/4012e6b933cf4cb3e0275a3586e0ebc8c63b14ad5d9d9928ef79eea35cc9/pycrashreport-2.13.0.tar.gz", hash = "sha256:4c586ea7cad1f5177773d2fe32c730e2406322155d9ac4bb7e3c5f8f79f97eb8", size = 124321, upload-time = "2026-12-14T07:30:51.545Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/26/d5/c0d8f8f951e2748de44d4ced7f5a685bda5736173ca5ee0ed9681440a044/pycrashreport-2.11.0-py3-none-any.whl", hash = "sha256:b68867fc7b8b3fb0d4cc972294fb4f058667f975b0bf93974491262d007a9ced", size = 38331, upload-time = "2026-12-06T06:24:43.877Z" },
+    { url = "https://files.pythonhosted.org/packages/29/4b/1498bcefbb3fbdfb393c4aee1c3ebbe9307bbd34ed6aa838d40860e85bb3/pycrashreport-2.13.0-py3-none-any.whl", hash = "sha256:deade01dd638457b1fb0bb8fe6035b6e7fc862090149574607e5efe0ab710fec", size = 39667, upload-time = "2026-12-14T07:30:50.281Z" },
 ]
 
 [[package]]
@@ -1588,16 +1588,16 @@ wheels = [
 
 [[package]]
 name = "pykdebugparser"
-version = "1.10.1"
+version = "1.10.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "bytestruct" },
     { name = "click" },
     { name = "termcolor" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d9/ac/c74da82cc60a5d72eccd1479c09fe766172737d6bedcc52f591d8b87369c/pykdebugparser-1.10.1.tar.gz", hash = "sha256:cf526bb54b0e3d3b9afd1a9bec6e3892a1555c23b5b854048be54075ab524e08", size = 5192048, upload-time = "2026-12-13T06:41:58.485Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/08/5a/387b365f40d0a60cfc1b62e93849094a56afc77b72142b333fc79129b562/pykdebugparser-1.10.2.tar.gz", hash = "sha256:cac410953a8b56c9fe04703f1cc9c64da75291102d14be03112b21930e7ec516", size = 5192187, upload-time = "2026-12-15T09:52:51.156Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/66/0d/5124439d35d0b10c36ec0f8d7621c2b8fa398618901772b3cfe9fcb84e7e/pykdebugparser-1.10.1-py2.py3-none-any.whl", hash = "sha256:863d87160af2e8de087987e15ee9f638eaa391da9afe3c06ef08d8afbad500f4", size = 5154022, upload-time = "2026-12-13T06:41:56.832Z" },
+    { url = "https://files.pythonhosted.org/packages/16/a8/d408ed8680b01086b22b1f483f35703d41da9bad2a5ba7a72097359746e5/pykdebugparser-1.10.2-py2.py3-none-any.whl", hash = "sha256:6cd1a4ae167bc45c2e071df82f2d74fabac1d6861ce3d038815735a13f654f37", size = 5154002, upload-time = "2026-12-15T09:52:49.505Z" },
 ]
 
 [[package]]
@@ -1680,7 +1680,7 @@ wheels = [
 
 [[package]]
 name = "pymobiledevice3"
-version = "11.76.0"
+version = "11.78.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ansilogs" },
@@ -1729,9 +1729,9 @@ dependencies = [
     { name = "uvicorn" },
     { name = "wsproto" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/83/8d/7d8d619b7eb7e097e64207ec712f1e352773c6a8472262b19576dc1caf82/pymobiledevice3-11.76.0.tar.gz", hash = "sha256:18bff0f0b1d053e06faea8a7b80d7b41083c1bdcade2e9c8736b90fd5d7696a9", size = 1984332, upload-time = "2026-12-13T07:17:20.316Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d4/bd/91e714a722ebb056dd952ae85fe57961a0fb003350cfc3e134ea9c07d7bc/pymobiledevice3-11.78.1.tar.gz", hash = "sha256:b57302137834ad68fe03d988f17ae0a97a5a366ebd15a41b326b73d8ff5c903e", size = 1990921, upload-time = "2026-12-18T00:44:51.248Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4a/2f/32b410275e3fae92a8ebc7bde4c46efab80fbcaf9a54f05660f220a5da88/pymobiledevice3-11.76.0-py3-none-any.whl", hash = "sha256:57226b18363eef4b4aa2531faf6d841352c4ab9e2255e2487795496da2a629a2", size = 1554068, upload-time = "2026-12-13T07:17:18.164Z" },
+    { url = "https://files.pythonhosted.org/packages/23/1d/42fce33c704a77c0d006aacad2ac9aae63e42a1c29ff68c1654ac16b11f3/pymobiledevice3-11.78.1-py3-none-any.whl", hash = "sha256:a5a0366293c3d1134556e843c256bd64548e4db948aa543773d850c39273fb7a", size = 1557107, upload-time = "2026-12-18T00:44:48.891Z" },
 ]
 
 [[package]]
