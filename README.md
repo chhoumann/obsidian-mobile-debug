@@ -357,7 +357,7 @@ The vault on your phone holds your notes, so `omd` refuses risky writes unless y
 Bug reports and fixes are welcome in [issues](https://github.com/chhoumann/obsidian-mobile-debug/issues). Before you open a pull request, run the checks CI runs:
 
 ```shell
-uv run --locked pytest -q -n logical --dist worksteal
+uv run --locked pytest -q -n 8 --dist worksteal
 uv run --locked ruff check
 uv run --locked ruff format --check
 uv run --locked ty check src tests

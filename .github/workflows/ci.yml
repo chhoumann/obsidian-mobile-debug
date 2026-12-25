@@ -41,7 +41,9 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: ${{ matrix.python }}
-      - run: uv run --locked pytest -q -n logical --dist worksteal
+      # The slow tests wait for processes more than they compute. Eight workers
+      # took half the time of one per core on the 3-core macOS runner.
+      - run: uv run --locked pytest -q -n 8 --dist worksteal
 
   wheel:
     name: Installed Android wheel
@@ -88,7 +90,7 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.11"
-      - run: uv run --isolated --resolution lowest-direct --all-groups --extra ios pytest -q -n logical --dist worksteal
+      - run: uv run --isolated --resolution lowest-direct --all-groups --extra ios pytest -q -n 8 --dist worksteal
 
   lint:
     name: ruff
