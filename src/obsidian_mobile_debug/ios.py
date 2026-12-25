@@ -29,6 +29,7 @@ import logging
 import os
 import posixpath
 import re
+import sys
 from collections.abc import AsyncIterator, Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -55,6 +56,13 @@ from .timeouts import timeout_seconds
 
 DEFAULT_BUNDLE = "md.obsidian"
 RESULT_TOKEN = "__omd_r"
+PAGE_FACTS_JS = (
+    "JSON.stringify({opened: Boolean(window.opener), protocol: location.protocol})"
+)
+CLOSED_PAGE_POLL_SECONDS = 0.1
+# Every app announces itself and lists its pages within 0.4s of connecting, except
+# a suspended one, which may never answer.
+APP_LISTING_SECONDS = 1.0
 DEVICE_HINT = (
     "Unlock the phone, trust this computer, and confirm it is connected over USB."
 )
@@ -104,18 +112,18 @@ def collect_local_file_manifest(local_dir: Path) -> dict[str, dict[str, Any]]:
     return files
 
 
-def page_matches_bundle(page: Any, bundle: str) -> bool:
-    """Whether an inspector page belongs to the requested bundle.
+def app_matches_bundle(application: Any, bundle: str) -> bool:
+    """Whether an inspectable app is the requested bundle.
 
-    Obsidian's iOS inspector page does not always report bundle == md.obsidian,
+    Obsidian does not always report bundle == md.obsidian on iOS,
     so fall back to a name match - but only when targeting the default bundle,
     so an explicit --bundle for another app never silently hits Obsidian.
     """
-    if page.application.bundle == bundle:
+    if application.bundle == bundle:
         return True
     if bundle != DEFAULT_BUNDLE:
         return False
-    name = (page.application.name or "").lower()
+    name = (application.name or "").lower()
     return "obsidian" in name
 
 
@@ -220,8 +228,8 @@ def _inspector(lockdown: Any) -> Any:
 
     class Inspector(WebinspectorService):
         # get_open_application_pages(timeout) sleeps for the entire argument.
-        # Observe the actual application list (including an empty reply), then
-        # wait for each application's listing or disconnection instead.
+        # Observe what the phone reports instead: wait for the wanted app as long
+        # as it takes, and for the others only while they may still answer.
         listed = False
         changed = asyncio.Event()
 
@@ -231,69 +239,169 @@ def _inspector(lockdown: Any) -> Any:
                 self.listed = True
             self.changed.set()
 
-        async def pages(self) -> list[Any]:
+        async def pages(self, bundle: str) -> list[Any]:
             receiver = self._recv_task
             if receiver is None:
                 raise DeviceError("Web Inspector is not connected.")
             receiver.add_done_callback(lambda _: self.changed.set())
             await self._get_connected_applications()
-            while (
-                not self.listed
-                or self.connected_application.keys() - self.application_pages.keys()
-            ):
+            deadline = None
+            while True:
                 if receiver.done():
                     await receiver
                     raise DeviceError(
                         "Web Inspector disconnected during page discovery."
                     )
+                silent = self.connected_application.keys() - self.application_pages
+                wanted = {
+                    key
+                    for key, app in self.connected_application.items()
+                    if app_matches_bundle(app, bundle)
+                }
+                if wanted and not silent:
+                    break
+                if self.listed and deadline is None:
+                    deadline = asyncio.get_running_loop().time() + APP_LISTING_SECONDS
                 self.changed.clear()
-                await self.changed.wait()
+                try:
+                    async with asyncio.timeout_at(
+                        None if wanted & silent else deadline
+                    ):
+                        await self.changed.wait()
+                except TimeoutError:
+                    break
             return [
                 ApplicationPage(app, page)
                 for key, app in self.connected_application.items()
-                for page in self.application_pages[key].values()
+                for page in self.application_pages.get(key, {}).values()
             ]
+
+        def is_listed(self, target: Any) -> bool:
+            listed = self.application_pages.get(target.application.id_, {})
+            return any(page.id_ == target.page.id_ for page in listed.values())
 
     return Inspector(lockdown=lockdown)
 
 
 @contextlib.asynccontextmanager
-async def inspector_session(lockdown: Any, bundle: str):
-    """One inspector session on the bundle's page; the caller holds the inspector lock."""
-
+async def connected_inspector(lockdown: Any):
     inspector = _inspector(lockdown=lockdown)
     await bounded(inspector.connect(), "Web Inspector")
-    session = None
     try:
         async with inspector:
-            target, session = await bounded(
-                open_session(inspector, bundle), "Web Inspector"
-            )
-            yield target, session
+            yield inspector
     finally:
-        # pymobiledevice3 never cancels the session's busy-polling receive
-        # task; verify opens several sessions per run, so leaked tasks would
-        # spin (sleep(0) loop) for the rest of the process.
-        receive_task = getattr(session, "_receive_task", None)
-        if receive_task is not None:
-            receive_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await receive_task
         await inspector.close()
 
 
+@contextlib.asynccontextmanager
+async def inspector_session(lockdown: Any, bundle: str):
+    """One inspector session on the bundle's page; the caller holds the inspector lock."""
+    async with connected_inspector(lockdown) as inspector:
+        target, session = await bounded(
+            open_session(inspector, bundle), "Web Inspector"
+        )
+        try:
+            yield target, session
+        finally:
+            await close_session(session)
+
+
+async def close_session(session: Any) -> None:
+    # pymobiledevice3 never cancels the session's busy-polling receive
+    # task; verify opens several sessions per run, so leaked tasks would
+    # keep polling for the rest of the process.
+    receive_task = getattr(session, "_receive_task", None)
+    if receive_task is not None:
+        receive_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await receive_task
+
+
 async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
-    pages = await inspector.pages()
-    target = next((page for page in pages if page_matches_bundle(page, bundle)), None)
-    if target is None:
+    pages = await inspector.pages(bundle)
+    matching = [page for page in pages if app_matches_bundle(page.application, bundle)]
+    if not matching:
         raise DeviceError(
             f"No inspectable page for bundle {bundle!r}. Unlock the phone, open the app, and "
             "enable Settings > Apps > Safari > Advanced > Web Inspector.\n"
             f"Pages seen: {[str(page) for page in pages]}"
         )
+    if bundle == DEFAULT_BUNDLE:
+        return await open_obsidian_session(inspector, matching)
+    # Only Obsidian's own page can be told apart; another app gets its first one.
+    target = matching[0]
     session = await inspector.inspector_session(target.application, target.page)
     await session.runtime_enable()
     return target, session
+
+
+async def open_obsidian_session(inspector: Any, pages: list[Any]) -> tuple[Any, Any]:
+    """Attach to the one page that runs Obsidian; none or several is an error.
+
+    Obsidian opens each sidebar as a window of its own, and those can report the
+    app's URL in the listing. Only the pages themselves can tell: a sidebar has
+    an opener, the app's page does not, not even while it is still loading.
+    """
+
+    async def attach(target: Any) -> tuple[Any, dict[str, Any]]:
+        session = await inspector.inspector_session(target.application, target.page)
+        try:
+            await session.runtime_enable()
+            facts = await session.runtime_evaluate(PAGE_FACTS_JS, return_by_value=True)
+            return session, json.loads(facts)
+        except BaseException:
+            await close_session(session)
+            raise
+
+    probes = {asyncio.create_task(attach(page)): page for page in pages}
+    selected = None
+    try:
+        # A page that closes meanwhile never answers; it only leaves the listing.
+        while pending := [
+            probe
+            for probe, page in probes.items()
+            if not probe.done() and inspector.is_listed(page)
+        ]:
+            await asyncio.wait(
+                pending,
+                timeout=CLOSED_PAGE_POLL_SECONDS,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        roles = {probe: _page_role(probe) for probe in probes}
+        apps = [probe for probe, role in roles.items() if role == "Obsidian"]
+        if len(apps) != 1:
+            listing = "\n".join(
+                f"  {page} | {roles[probe]}" for probe, page in probes.items()
+            )
+            raise DeviceError(
+                f"Found {len(apps)} pages running Obsidian, expected one.\n"
+                f"Pages:\n{listing}\n"
+                "Bring Obsidian to the foreground and wait for it to load, "
+                "then check with `omd ios pages`."
+            )
+        selected = apps[0]
+        return probes[selected], selected.result()[0]
+    finally:
+        rejected = [probe for probe in probes if probe is not selected]
+        for probe in rejected:
+            probe.cancel()
+        for result in await asyncio.gather(*rejected, return_exceptions=True):
+            if not isinstance(result, BaseException):
+                await close_session(result[0])
+
+
+def _page_role(probe: asyncio.Task[tuple[Any, dict[str, Any]]]) -> str:
+    if not probe.done():
+        return "closed"
+    if error := probe.exception():
+        return f"could not be read: {error!r}"
+    _session, facts = probe.result()
+    if facts["opened"]:
+        return "opened by another page"
+    if facts["protocol"] != "capacitor:":
+        return "not an app page"
+    return "Obsidian"
 
 
 # ---------- robust async-aware eval (stash-and-poll) ----------
@@ -681,20 +789,26 @@ async def provision_scratch_vault(
 
 # ---------- commands ----------
 async def cmd_pages(device: IOSDevice, args: argparse.Namespace) -> int:
-
-    async with device.connect():
-        inspector = _inspector(lockdown=device.lockdown)
-        await bounded(inspector.connect(), "Web Inspector")
-        try:
-            async with inspector:
-                pages = await bounded(inspector.pages(), "Web Inspector")
-        finally:
-            await inspector.close()
-    if args.json:
-        print_json([str(page) for page in pages])
-    else:
+    async with (
+        device.connect(),
+        connected_inspector(device.lockdown) as inspector,
+    ):
+        pages = await bounded(inspector.pages(device.bundle), "Web Inspector")
+        if args.json:
+            print_json([str(page) for page in pages])
+            return 0
+        # Printed first: a suspended app still lists its pages but never answers.
         for page in pages:
-            print(page)
+            print(f"{page.page.id_}: {page}", flush=True)
+        try:
+            target, session = await bounded(
+                open_session(inspector, device.bundle), "Web Inspector"
+            )
+        except DeviceError as exc:
+            print(exc, file=sys.stderr)
+            return 0
+        await close_session(session)
+        print(f"omd uses page {target.page.id_}")
     return 0
 
 
