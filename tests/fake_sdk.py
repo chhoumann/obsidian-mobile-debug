@@ -15,6 +15,7 @@ APK_SIGNER = "bd3bd52f4427b5ab7f8059d071a35e3de943c646546d32313da5f1cac254b7e4"
 
 LISTEN = """
 def listen(*ports):
+    import socket, threading
     for port in ports:
         sock = socket.create_server(("127.0.0.1", port))
         threading.Thread(target=accept, args=(sock,), daemon=True).start()
@@ -27,8 +28,10 @@ def accept(sock):
             log.write(client.recv(100))
 """
 
-HEADER = """#!{python}
-import hashlib, json, os, pathlib, shutil, signal, socket, subprocess, sys, threading, time
+# A run calls these tools dozens of times, so they start without site-packages
+# and import the slower modules only where they are used.
+HEADER = """#!{python} -IS
+import os, pathlib, sys
 state = pathlib.Path({state!r})
 args = sys.argv[1:]
 """
@@ -41,6 +44,7 @@ if args == ["-version"]:
 elif args == ["-accel-check"]:
     print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
 else:
+    import json, signal, subprocess
     (state / "emulator.json").write_text(json.dumps({"args": args, "env": dict(os.environ)}))
     if (state / "emulator-dies").exists():
         sys.exit("qemu: could not allocate guest memory")
@@ -67,6 +71,7 @@ def device(command):
             return "offline" if (state / "emulator-dies").exists() else "device"
         case ["shell", "getprop", "sys.boot_completed"]:
             if (state / "signal-during-boot").exists():
+                import signal
                 os.kill(os.getppid(), signal.SIGTERM)
                 return ""
             return "1"
@@ -102,10 +107,12 @@ def device(command):
         case ["logcat", "-d", *_]:
             return "E AndroidRuntime: FATAL EXCEPTION: main"
         case ["push", local, remote]:
+            import shutil
             shutil.copy(local, state / remote.replace("/", "_"))
         case ["shell", "stat", "-c", "%s", remote]:
             return str((state / remote.replace("/", "_")).stat().st_size)
         case ["shell", "sha256sum", remote]:
+            import hashlib
             data = (state / remote.replace("/", "_")).read_bytes()
             return f"{hashlib.sha256(data).hexdigest()}  {remote}"
     return ""
@@ -117,9 +124,11 @@ if args == ["version"]:
         sys.exit("adb: cannot execute")
     print("Android Debug Bridge version 1.0.41\\nVersion 37.0.1-1")
 elif args[0] == "serve":
+    import signal
     listen(int(args[1]))
     signal.pause()
 elif "nodaemon" in args:
+    import json, signal
     (state / "server.json").write_text(json.dumps({"args": args, "env": dict(os.environ)}))
     (state / "server.pid").write_text(str(os.getpid()))
     reply = int(args[args.index("--reply-fd") + 1])
@@ -128,6 +137,7 @@ elif "nodaemon" in args:
     os.close(reply)
     signal.pause()
 elif args[-1] == "start-server":
+    import json, subprocess
     (state / "server.json").write_text(json.dumps({"args": args, "env": dict(os.environ)}))
     port = os.environ["ANDROID_ADB_SERVER_PORT"]
     server = subprocess.Popen(
@@ -136,6 +146,7 @@ elif args[-1] == "start-server":
     )
     server_file().write_text(str(server.pid))
 elif args == ["kill-server"]:
+    import signal
     os.kill(int(server_file().read_text()), signal.SIGTERM)
 elif args[0] == "-s":
     with open(state / "device-commands", "a") as log:
@@ -149,6 +160,7 @@ if args == ["--version"]:
 elif args[:2] == ["create", "avd"] and (state / "avd-fails").exists():
     sys.exit("Error: no space left on device")
 elif any(arg.startswith("build-tools") for arg in args):
+    import shutil, time
     root = pathlib.Path(args[0].split("=", 1)[1])
     assert (root / "licenses/android-sdk-license").is_file(), "license not accepted"
     target = root / "build-tools/34.0.0/apksigner"
