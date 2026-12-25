@@ -10,6 +10,7 @@ from fake_phone import SCRATCH, FakeAndroid, FakePage, FakePhone
 
 from obsidian_mobile_debug import android, device
 from obsidian_mobile_debug.errors import DeviceError, OmdError
+from obsidian_mobile_debug.timeouts import Deadline
 
 
 class FlakyPhone(FakePhone):
@@ -65,7 +66,7 @@ def test_vault_wait_never_swallows_an_exit_or_a_refusal(monkeypatch, stop):
 
 
 def test_vault_wait_names_the_attempts_when_it_gives_up(monkeypatch):
-    monkeypatch.setattr(device, "VAULT_SWITCH_TIMEOUT", 0)
+    monkeypatch.setattr(device, "Deadline", lambda: Deadline(0))
     phone = FakePhone("/storage/emulated/0/Documents/notes", set())
     with pytest.raises(DeviceError, match=f"Vault '{SCRATCH}' did not open") as excinfo:
         wait_for_scratch(phone, monkeypatch)

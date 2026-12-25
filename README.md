@@ -178,6 +178,8 @@ omd android setup
 
 `setup` downloads the Android SDK and the latest Obsidian APK, verifies both, and boots a headless emulator. Everything goes in its own cache folder unless `ANDROID_SDK_ROOT` is set or, on macOS, Homebrew's `android-commandlinetools` is present. Without hardware acceleration, the first boot can take 15 to 30 minutes.
 
+By default, setup waits for ADB and a stable boot until you cancel with Ctrl+C. Use `--adb-timeout` and `--boot-timeout` to limit those waits in seconds. Software emulation keeps Android’s service timeouts unless you pass `--timeout-multiplier`.
+
 Some defaults come from environment variables, and a flag overrides its variable. Names like `API` and `DEVICE` are often set for other reasons, so check your shell first.
 
 | Variable | Flag | Default |
@@ -307,6 +309,8 @@ Run each as `omd ios <command>` or `omd android <command>`, and add `--help` to 
 | `doctor` | Android | Check your machine can run a throwaway emulator. |
 | `screenshot <file>` | Android | Save the screen as a PNG while it shows only Obsidian. |
 | `setup` | Android | Create an emulator with Obsidian that keeps running. |
+
+Device operations and evaluations wait without a default deadline. Pass `--timeout SECONDS` to limit each operation or wait, or press Ctrl+C to cancel. For `verify`, `--probe-timeout SECONDS` overrides that limit for each probe.
 
 With several devices attached, pass `--device` or set `OMD_DEVICE` to an iPhone UDID or adb serial. Android also reads `ANDROID_SERIAL`. If you name none, `omd` lists them and stops.
 
