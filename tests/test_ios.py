@@ -1,7 +1,10 @@
 """iOS pure helpers: backup path derivation, vault guards, file resolution."""
 
 import argparse
+import asyncio
 import json
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -91,33 +94,25 @@ def test_resolve_plugin_files_needs_repo_or_main():
         device.resolve_plugin_files(args)
 
 
-class _FakeApp:
-    def __init__(self, bundle, name):
-        self.bundle = bundle
-        self.name = name
+def _app(bundle, name):
+    return types.SimpleNamespace(bundle=bundle, name=name)
 
 
-class _FakePage:
-    def __init__(self, bundle, name):
-        self.application = _FakeApp(bundle, name)
+def test_app_matches_bundle_exact():
+    assert ios.app_matches_bundle(_app("com.example.app", "Example"), "com.example.app")
 
 
-def test_page_matches_bundle_exact():
-    page = _FakePage("com.example.app", "Example")
-    assert ios.page_matches_bundle(page, "com.example.app")
-
-
-def test_page_matches_bundle_default_name_fallback():
-    # Obsidian's page may not report bundle == md.obsidian; name fallback applies
+def test_app_matches_bundle_default_name_fallback():
+    # Obsidian may not report bundle == md.obsidian; name fallback applies
     # only for the default bundle.
-    page = _FakePage("com.apple.WebKit.WebContent", "Obsidian")
-    assert ios.page_matches_bundle(page, ios.DEFAULT_BUNDLE)
+    app = _app("com.apple.WebKit.WebContent", "Obsidian")
+    assert ios.app_matches_bundle(app, ios.DEFAULT_BUNDLE)
 
 
-def test_page_matches_bundle_non_default_is_strict():
+def test_app_matches_bundle_non_default_is_strict():
     # An explicit --bundle for another app must not silently match Obsidian.
-    page = _FakePage("com.apple.WebKit.WebContent", "Obsidian")
-    assert not ios.page_matches_bundle(page, "com.example.app")
+    app = _app("com.apple.WebKit.WebContent", "Obsidian")
+    assert not ios.app_matches_bundle(app, "com.example.app")
 
 
 def test_safe_segment():
@@ -173,7 +168,6 @@ def test_cmd_provision_remove_refuses_name_match_without_recorded_path():
 
 
 def test_slow_inspector_poll_counts_towards_eval_deadline():
-    import asyncio
 
     class SlowInspector:
         async def runtime_evaluate(self, expression, return_by_value):
@@ -186,7 +180,6 @@ def test_slow_inspector_poll_counts_towards_eval_deadline():
 
 
 def test_missing_ios_dependency_explains_extra(monkeypatch):
-    import sys
 
     monkeypatch.setitem(sys.modules, "pymobiledevice3.lockdown", None)
     with pytest.raises(OmdError, match="--extra ios"):
@@ -227,7 +220,6 @@ def test_device_policy_uses_the_app_container_sibling():
 
 
 def test_bounded_afc_fails_a_wedged_request(monkeypatch):
-    import asyncio
     import functools
 
     def path_checked(method):
@@ -263,9 +255,6 @@ def test_bounded_afc_fails_a_wedged_request(monkeypatch):
 
 
 def test_ios_device_selection_refuses_to_guess(monkeypatch):
-    import asyncio
-    import sys
-    import types
 
     attached = [types.SimpleNamespace(serial=udid) for udid in ("AAA", "BBB", "AAA")]
     connected = []
@@ -303,7 +292,6 @@ def test_ios_device_selection_refuses_to_guess(monkeypatch):
 
 
 def test_large_expression_sent_in_one_inspector_request():
-    import asyncio
 
     requests = []
     expr = json.dumps("📱 ' \\ " * 2048, ensure_ascii=False)
@@ -320,12 +308,16 @@ def test_large_expression_sent_in_one_inspector_request():
     assert poll.startswith("JSON.stringify")
 
 
-def test_page_discovery_waits_for_listings_and_handles_empty_reply(monkeypatch):
-    import asyncio
-    import sys
-    import types
+OBSIDIAN = _app("md.obsidian", "Obsidian")
+OTHER = _app("com.example.app", "Other")
+APP_LIST = "_rpc_reportConnectedApplicationList:"
 
-    class Inspector:
+
+@pytest.fixture
+def discover(monkeypatch):
+    """Run page discovery while the phone reports ``events``: (selector, apps, pages)."""
+
+    class Service:
         def __init__(self, lockdown):
             self._recv_task = asyncio.create_task(asyncio.Event().wait())
             self.connected_application = {}
@@ -335,40 +327,79 @@ def test_page_discovery_waits_for_listings_and_handles_empty_reply(monkeypatch):
             pass
 
         async def _handle_recv(self, plist):
-            if "apps" in plist:
-                self.connected_application = plist["apps"]
-            else:
-                self.application_pages.update(plist["pages"])
+            self.connected_application.update(plist["apps"])
+            self.application_pages.update(plist["pages"])
 
     module = types.ModuleType("pymobiledevice3.services.webinspector")
-    monkeypatch.setattr(module, "WebinspectorService", Inspector, raising=False)
+    monkeypatch.setattr(module, "WebinspectorService", Service, raising=False)
     monkeypatch.setattr(
         module, "ApplicationPage", lambda app, page: (app, page), raising=False
     )
     monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(ios, "APP_LISTING_SECONDS", 0.05)
 
-    async def run():
-        for apps in [{}, {"a": "Obsidian", "b": "Other"}]:
+    def run(*events, then_after=0.0, then=()):
+        async def scenario():
             inspector = ios._inspector(None)
-            result = asyncio.create_task(inspector.pages())
-            await asyncio.sleep(0)
-            assert not result.done()
-            await inspector._handle_recv(
-                {"__selector": "_rpc_reportConnectedApplicationList:", "apps": apps}
-            )
-            if apps:
-                await inspector._handle_recv(
-                    {"__selector": "_rpc_applicationSentListing:", "pages": {"b": {}}}
-                )
-                await asyncio.sleep(0)
-                assert not result.done()
-                await inspector._handle_recv(
-                    {
-                        "__selector": "_rpc_applicationSentListing:",
-                        "pages": {"a": {1: "Vault"}},
-                    }
-                )
-            assert await result == ([("Obsidian", "Vault")] if apps else [])
-            inspector._recv_task.cancel()
+            result = asyncio.create_task(inspector.pages("md.obsidian"))
 
-    asyncio.run(run())
+            async def report(reported):
+                for selector, apps, pages in reported:
+                    await asyncio.sleep(0)
+                    assert not result.done(), "discovery ended before the phone did"
+                    await inspector._handle_recv(
+                        {"__selector": selector, "apps": apps, "pages": pages}
+                    )
+
+            await report(events)
+            if then:
+                await asyncio.sleep(then_after)
+                await report(then)
+            try:
+                return await asyncio.wait_for(result, 2)
+            finally:
+                inspector._recv_task.cancel()
+
+        return asyncio.run(scenario())
+
+    return run
+
+
+def test_page_discovery_waits_for_every_listing(discover):
+    pages = discover(
+        (APP_LIST, {"a": OBSIDIAN, "b": OTHER}, {}),
+        ("_rpc_applicationSentListing:", {}, {"b": {}}),
+        ("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}}),
+    )
+    assert pages == [(OBSIDIAN, "Vault")]
+
+
+def test_page_discovery_ends_when_no_app_is_open(discover):
+    assert discover((APP_LIST, {}, {})) == []
+
+
+def test_a_suspended_app_that_never_lists_its_pages_does_not_block_obsidian(discover):
+    pages = discover(
+        (APP_LIST, {"b": OTHER}, {}),
+        ("_rpc_applicationConnected:", {"a": OBSIDIAN}, {}),
+        ("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}}),
+    )
+    assert pages == [(OBSIDIAN, "Vault")]
+
+
+def test_obsidian_is_found_when_it_connects_after_the_other_apps_listed(discover):
+    pages = discover(
+        (APP_LIST, {"b": OTHER}, {"b": {}}),
+        ("_rpc_applicationConnected:", {"a": OBSIDIAN}, {}),
+        ("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}}),
+    )
+    assert pages == [(OBSIDIAN, "Vault")]
+
+
+def test_page_discovery_waits_for_a_busy_obsidian(discover):
+    pages = discover(
+        (APP_LIST, {"a": OBSIDIAN}, {}),
+        then_after=0.2,
+        then=[("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}})],
+    )
+    assert pages == [(OBSIDIAN, "Vault")]

@@ -101,7 +101,7 @@ class Inspector:
     async def __aexit__(self, *_exc):
         pass
 
-    async def pages(self):
+    async def pages(self, bundle):
         return list(self.listed)
 
     def is_listed(self, target):

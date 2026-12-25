@@ -60,6 +60,9 @@ PAGE_FACTS_JS = (
     "JSON.stringify({opened: Boolean(window.opener), protocol: location.protocol})"
 )
 CLOSED_PAGE_POLL_SECONDS = 0.1
+# Every app announces itself and lists its pages within 0.4s of connecting, except
+# a suspended one, which may never answer.
+APP_LISTING_SECONDS = 1.0
 DEVICE_HINT = (
     "Unlock the phone, trust this computer, and confirm it is connected over USB."
 )
@@ -109,18 +112,18 @@ def collect_local_file_manifest(local_dir: Path) -> dict[str, dict[str, Any]]:
     return files
 
 
-def page_matches_bundle(page: Any, bundle: str) -> bool:
-    """Whether an inspector page belongs to the requested bundle.
+def app_matches_bundle(application: Any, bundle: str) -> bool:
+    """Whether an inspectable app is the requested bundle.
 
-    Obsidian's iOS inspector page does not always report bundle == md.obsidian,
+    Obsidian does not always report bundle == md.obsidian on iOS,
     so fall back to a name match - but only when targeting the default bundle,
     so an explicit --bundle for another app never silently hits Obsidian.
     """
-    if page.application.bundle == bundle:
+    if application.bundle == bundle:
         return True
     if bundle != DEFAULT_BUNDLE:
         return False
-    name = (page.application.name or "").lower()
+    name = (application.name or "").lower()
     return "obsidian" in name
 
 
@@ -225,8 +228,8 @@ def _inspector(lockdown: Any) -> Any:
 
     class Inspector(WebinspectorService):
         # get_open_application_pages(timeout) sleeps for the entire argument.
-        # Observe the actual application list (including an empty reply), then
-        # wait for each application's listing or disconnection instead.
+        # Observe what the phone reports instead: wait for the wanted app as long
+        # as it takes, and for the others only while they may still answer.
         listed = False
         changed = asyncio.Event()
 
@@ -236,27 +239,41 @@ def _inspector(lockdown: Any) -> Any:
                 self.listed = True
             self.changed.set()
 
-        async def pages(self) -> list[Any]:
+        async def pages(self, bundle: str) -> list[Any]:
             receiver = self._recv_task
             if receiver is None:
                 raise DeviceError("Web Inspector is not connected.")
             receiver.add_done_callback(lambda _: self.changed.set())
             await self._get_connected_applications()
-            while (
-                not self.listed
-                or self.connected_application.keys() - self.application_pages.keys()
-            ):
+            deadline = None
+            while True:
                 if receiver.done():
                     await receiver
                     raise DeviceError(
                         "Web Inspector disconnected during page discovery."
                     )
+                silent = self.connected_application.keys() - self.application_pages
+                wanted = {
+                    key
+                    for key, app in self.connected_application.items()
+                    if app_matches_bundle(app, bundle)
+                }
+                if wanted and not silent:
+                    break
+                if self.listed and deadline is None:
+                    deadline = asyncio.get_running_loop().time() + APP_LISTING_SECONDS
                 self.changed.clear()
-                await self.changed.wait()
+                try:
+                    async with asyncio.timeout_at(
+                        None if wanted & silent else deadline
+                    ):
+                        await self.changed.wait()
+                except TimeoutError:
+                    break
             return [
                 ApplicationPage(app, page)
                 for key, app in self.connected_application.items()
-                for page in self.application_pages[key].values()
+                for page in self.application_pages.get(key, {}).values()
             ]
 
         def is_listed(self, target: Any) -> bool:
@@ -302,8 +319,8 @@ async def close_session(session: Any) -> None:
 
 
 async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
-    pages = await inspector.pages()
-    matching = [page for page in pages if page_matches_bundle(page, bundle)]
+    pages = await inspector.pages(bundle)
+    matching = [page for page in pages if app_matches_bundle(page.application, bundle)]
     if not matching:
         raise DeviceError(
             f"No inspectable page for bundle {bundle!r}. Unlock the phone, open the app, and "
@@ -776,7 +793,7 @@ async def cmd_pages(device: IOSDevice, args: argparse.Namespace) -> int:
         device.connect(),
         connected_inspector(device.lockdown) as inspector,
     ):
-        pages = await bounded(inspector.pages(), "Web Inspector")
+        pages = await bounded(inspector.pages(device.bundle), "Web Inspector")
         if args.json:
             print_json([str(page) for page in pages])
             return 0
