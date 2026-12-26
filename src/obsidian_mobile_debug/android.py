@@ -393,7 +393,7 @@ async def _evaluate(
     events: list[dict[str, Any]] | None = None,
 ) -> Any:
     try:
-        with waiting("the JavaScript to finish", UNSTICK_HINT):
+        with waiting("the JavaScript to finish"):
             async with asyncio.timeout(deadline.remaining()):
                 if events is not None:
                     await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
@@ -607,6 +607,7 @@ class AndroidDevice:
     """One adb serial: CDP for the page, adb shell/push for vault files."""
 
     platform = "android"
+    wait_hint = UNSTICK_HINT
 
     def __init__(
         self,
@@ -646,14 +647,16 @@ class AndroidDevice:
 
     def _app_pids(self) -> list[str]:
         pidof = self.run_adb(["shell", "pidof", shlex.quote(self.bundle)], check=False)
-        # Without a match pidof only exits 1; a message means it did not run.
-        if pidof.returncode and (problem := pidof.stderr.strip()):
+        problem = pidof.stderr.strip()
+        # Only a plain exit 1 is pidof's own "no match". When the device drops out
+        # meanwhile, adb exits 255, often without a word.
+        if pidof.returncode and (pidof.returncode != 1 or problem):
             # A phone may come back; an emulator whose own port closed cannot.
             emulator = re.fullmatch(r"emulator-(\d+)", self.serial)
             gone = emulator and not is_listening(int(emulator[1]))
             raise (OmdError if gone else DeviceError)(
                 f"Could not check on {self.serial} whether {self.bundle} is running: "
-                f"{problem}"
+                f"{problem or f'adb stopped with exit code {pidof.returncode}'}"
             )
         return pidof.stdout.split()
 

@@ -39,7 +39,6 @@ from uuid import uuid4
 from . import provision as prov
 from .commands import cmd_eval, cmd_provision, cmd_reload, print_json
 from .device import (
-    UNSTICK_HINT,
     choose_device,
     guard_real_vault,
     in_vault,
@@ -71,6 +70,11 @@ DEVICE_HINT = (
     "Unlock the phone, trust this computer, and confirm it is connected over USB."
 )
 OPEN_APP_HINT = "Unlock the phone and open the app."
+# pymobiledevice3 documents the ten seconds, counted from the previous session.
+CONNECT_HINT = (
+    "An iPhone can take about 10 seconds to accept a new connection. "
+    "If it takes much longer, unlock the phone and open the app."
+)
 
 T = TypeVar("T")
 
@@ -296,7 +300,7 @@ def _inspector(lockdown: Any) -> Any:
 @contextlib.asynccontextmanager
 async def connected_inspector(lockdown: Any):
     inspector = _inspector(lockdown=lockdown)
-    await bounded(inspector.connect(), "Web Inspector")
+    await bounded(inspector.connect(), "Web Inspector", CONNECT_HINT)
     try:
         async with inspector:
             yield inspector
@@ -426,7 +430,7 @@ async def ev(session: Any, expr: str, eval_timeout: float | None = None) -> Any:
     """
     eval_timeout = timeout_seconds(eval_timeout)
     try:
-        with waiting("the JavaScript to finish", UNSTICK_HINT):
+        with waiting("the JavaScript to finish"):
             async with asyncio.timeout(eval_timeout):
                 return await _evaluate(session, expr)
     except TimeoutError as exc:
@@ -548,6 +552,7 @@ class IOSDevice:
     """An iPhone over usbmux: Web Inspector for the page, AFC for vault files."""
 
     platform = "ios"
+    wait_hint = CONNECT_HINT
 
     def __init__(self, lockdown: Any, bundle: str):
         self.lockdown = lockdown

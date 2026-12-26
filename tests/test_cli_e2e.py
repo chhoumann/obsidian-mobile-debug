@@ -120,7 +120,7 @@ def test_a_device_adb_loses_is_waited_for_only_while_it_can_return(
 
     def evaluate(expr):
         if "location.reload" in expr:
-            adb.fail_next_pidof("adb: device 'emulator-5554' not found")
+            adb.fail_pidof("adb: device 'emulator-5554' not found")
         return phone.ev(expr)
 
     with cdp_server(evaluate) as port:
@@ -129,10 +129,32 @@ def test_a_device_adb_loses_is_waited_for_only_while_it_can_return(
     assert code == (0 if comes_back else 1), capsys.readouterr().err
 
 
+@pytest.mark.parametrize("call", [1, 2, 3])
+def test_a_check_adb_cuts_short_does_not_mean_obsidian_stopped(
+    call, monkeypatch, tmp_path, capsys
+):
+    monkeypatch.setattr(device, "RECONNECT_POLL_SECONDS", 0)
+    monkeypatch.setattr(android, "is_listening", lambda port: True)
+    adb = FakeAdb(tmp_path, monkeypatch)
+    adb.fail_pidof(code=255, call=call)
+    phone = FakePhone("/storage/emulated/0/Documents/notes", set())
+    with cdp_server(phone.ev) as port:
+        adb.serve(port)
+        code = main(OPEN_SCRATCH)
+    error = capsys.readouterr().err
+    assert "stopped running" not in error and "is not running" not in error
+    # Nothing is connected yet at the first check, so that one ends the command.
+    assert code == (1 if call == 1 else 0), error
+    if call == 1:
+        assert "Could not check on emulator-5554" in error
+
+
 def test_a_device_without_pidof_is_not_called_disconnected(
     monkeypatch, tmp_path, capsys
 ):
-    FakeAdb(tmp_path, monkeypatch).fail_next_pidof("/system/bin/sh: pidof: not found")
+    FakeAdb(tmp_path, monkeypatch).fail_pidof(
+        "/system/bin/sh: pidof: not found", code=127
+    )
     assert main(["android", "diagnose"]) == 1
     error = capsys.readouterr().err
     assert "pidof: not found" in error
@@ -182,7 +204,10 @@ def test_javascript_that_takes_long_is_waited_for_out_loud(
     notices = [line for line in captured.err.splitlines() if "JavaScript" in line]
     assert len(notices) == 1, "omd waited without a word"
     notice = json.loads(notices[0])["waiting"] if as_json else notices[0]
-    assert notice.startswith("Still waiting for the JavaScript to finish.")
+    # It may well be healthy, so omd must not send anyone off to restart Obsidian.
+    assert notice == (
+        "Still waiting for the JavaScript to finish. Press Ctrl+C to stop."
+    )
 
 
 def test_ordinary_commands_stay_quiet(monkeypatch, tmp_path, capsys):

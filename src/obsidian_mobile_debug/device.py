@@ -92,6 +92,8 @@ class Device(Protocol):
     """A phone or emulator running Obsidian."""
 
     platform: str
+    # What helps when Obsidian takes long to answer.
+    wait_hint: str
 
     def connect(self) -> AbstractAsyncContextManager[Any]:
         """Hold the device for one command (iOS: the inspector lock, Android: a
@@ -284,7 +286,7 @@ async def in_vault(
         notice.enter_context(
             waiting(
                 lambda: f"{goal} ({last_attempt.splitlines()[0].rstrip('.')})",
-                UNSTICK_HINT,
+                device.wait_hint,
             )
         )
         while True:

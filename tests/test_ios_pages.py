@@ -252,7 +252,26 @@ def test_a_suspended_obsidian_is_waited_for_out_loud(
     assert main(["ios", *command, "--timeout", "0.5"]) == 1
     notice = capsys.readouterr().err.splitlines()[0]
     assert notice.startswith("Still waiting for "), "omd waited without a word"
-    assert "Unlock the" in notice and "open" in notice
+    assert "nlock the phone and open the app" in notice
+
+
+@pytest.mark.parametrize("command", [["diagnose"], ["eval", "1"]])
+def test_a_slow_connection_is_explained_rather_than_blamed(
+    command, inspect, capsys, monkeypatch
+):
+    async def connect(self):
+        await asyncio.sleep(0.3)
+
+    inspect(obsidian())
+    monkeypatch.setattr(Inspector, "connect", connect)
+    monkeypatch.setattr(timeouts, "NOTICE_SECONDS", 0.05)
+    assert main(["ios", *command]) == 0
+    notices = capsys.readouterr().err.splitlines()
+    assert len(notices) == 1
+    assert "can take about 10 seconds to accept a new connection" in notices[0], (
+        "omd made an ordinary connection sound like a problem"
+    )
+    assert "force-quit" not in notices[0] and "trust" not in notices[0]
 
 
 def test_an_obsidian_that_is_reloading_is_waited_for(inspect, capsys, monkeypatch):
