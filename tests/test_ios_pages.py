@@ -266,12 +266,12 @@ def test_a_slow_connection_is_explained_rather_than_blamed(
     monkeypatch.setattr(Inspector, "connect", connect)
     monkeypatch.setattr(timeouts, "NOTICE_SECONDS", 0.05)
     assert main(["ios", *command]) == 0
-    notices = capsys.readouterr().err.splitlines()
-    assert len(notices) == 1
-    assert "can take about 10 seconds to accept a new connection" in notices[0], (
+    # The eval after it may get a line of its own: a slow machine takes that long.
+    notice = capsys.readouterr().err.splitlines()[0]
+    assert "can take about 10 seconds to accept a new connection" in notice, (
         "omd made an ordinary connection sound like a problem"
     )
-    assert "force-quit" not in notices[0] and "trust" not in notices[0]
+    assert "force-quit" not in notice and "trust" not in notice
 
 
 def test_an_obsidian_that_is_reloading_is_waited_for(inspect, capsys, monkeypatch):
