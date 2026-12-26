@@ -62,6 +62,10 @@ VAULT_STATE_JS = f"""(() => {{
 class Page(Protocol):
     """One connection to Obsidian's page."""
 
+    def describe(self) -> dict[str, Any]:
+        """What a report says about the page itself, beyond the device."""
+        ...
+
     async def eval(
         self,
         expr: str,

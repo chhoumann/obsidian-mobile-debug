@@ -48,6 +48,7 @@ from pathlib import Path
 from typing import Any
 
 from . import provision as prov
+from .cli import DEFAULT_BUNDLE
 from .commands import (
     cmd_eval,
     cmd_provision,
@@ -337,8 +338,15 @@ def describe_target(target: dict[str, Any]) -> str:
     return " | ".join(parts)
 
 
-def select_obsidian_page(targets: list[dict[str, Any]]) -> dict[str, Any]:
-    """The one live Obsidian page; none or several is an error, never a guess."""
+def select_page(targets: list[dict[str, Any]], bundle: str) -> dict[str, Any]:
+    """The one live Obsidian page; none or several is an error, never a guess.
+
+    Only Obsidian's own page can be told apart; another app gets its first one.
+    """
+    if bundle != DEFAULT_BUNDLE:
+        if page := next((t for t in targets if t.get("type") == "page"), None):
+            return page
+        raise DeviceError(f"{bundle} shows no page. Open it, then retry.")
     live = [target for target in targets if is_live_obsidian_page(target)]
     if len(live) == 1:
         return live[0]
@@ -357,8 +365,10 @@ def select_obsidian_page(targets: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
-def discover_page_ws(port: int, timeout: float | None = None) -> tuple[str, str]:
-    page = select_obsidian_page(cdp_targets(port, timeout))
+def discover_page_ws(
+    port: int, timeout: float | None = None, bundle: str = DEFAULT_BUNDLE
+) -> tuple[str, str]:
+    page = select_page(cdp_targets(port, timeout), bundle)
     return page["webSocketDebuggerUrl"], page["url"]
 
 
@@ -390,9 +400,10 @@ async def ev(
     *,
     eval_timeout: float | None = None,
     await_promise: bool = True,
+    bundle: str = DEFAULT_BUNDLE,
 ) -> Any:
     deadline = Deadline(eval_timeout)
-    ws_url, _url = discover_page_ws(port, deadline.remaining())
+    ws_url, _url = discover_page_ws(port, deadline.remaining(), bundle)
     async with _cdp_connect(ws_url, deadline.remaining()) as ws:
         return await _evaluate(ws, expr, deadline, await_promise)
 
@@ -490,10 +501,12 @@ def format_cdp_console_event(
     return event
 
 
-async def capture_console_events(port: int, seconds: float) -> list[dict[str, Any]]:
+async def capture_console_events(
+    port: int, seconds: float, bundle: str = DEFAULT_BUNDLE
+) -> list[dict[str, Any]]:
     """Collect Runtime.consoleAPICalled events for a fixed window (omd logs analog)."""
     events: list[dict[str, Any]] = []
-    ws_url, _url = discover_page_ws(port)
+    ws_url, _url = discover_page_ws(port, bundle=bundle)
     async with _cdp_connect(ws_url) as ws:
         await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
         with contextlib.suppress(TimeoutError):
@@ -510,6 +523,7 @@ async def ev_with_console(
     eval_timeout: float | None = None,
     drain_seconds: float = 1.0,
     events: list[dict[str, Any]] | None = None,
+    bundle: str = DEFAULT_BUNDLE,
 ) -> tuple[Any, list[dict[str, Any]]]:
     """Evaluate JS while capturing console output on the SAME CDP socket.
 
@@ -524,7 +538,7 @@ async def ev_with_console(
     """
     events = events if events is not None else []
     deadline = Deadline(eval_timeout)
-    ws_url, _url = discover_page_ws(port, deadline.remaining())
+    ws_url, _url = discover_page_ws(port, deadline.remaining(), bundle)
     async with _cdp_connect(ws_url, deadline.remaining()) as ws:
         value = await _evaluate(ws, expr, deadline, True, events)
         if drain_seconds:
@@ -537,8 +551,12 @@ async def ev_with_console(
 class AndroidPage:
     """The WebView's CDP page behind a forwarded port; every call reconnects."""
 
-    def __init__(self, port: int):
+    def __init__(self, port: int, bundle: str = DEFAULT_BUNDLE):
         self.port = port
+        self.bundle = bundle
+
+    def describe(self) -> dict[str, Any]:
+        return {}
 
     async def eval(
         self,
@@ -548,19 +566,27 @@ class AndroidPage:
         await_promise: bool = True,
     ) -> Any:
         return await ev(
-            self.port, expr, eval_timeout=eval_timeout, await_promise=await_promise
+            self.port,
+            expr,
+            eval_timeout=eval_timeout,
+            await_promise=await_promise,
+            bundle=self.bundle,
         )
 
     async def probe(
         self, expr: str, *, eval_timeout: float | None, console: list[dict[str, Any]]
     ) -> Any:
         value, _events = await ev_with_console(
-            self.port, expr, eval_timeout=eval_timeout, events=console
+            self.port,
+            expr,
+            eval_timeout=eval_timeout,
+            events=console,
+            bundle=self.bundle,
         )
         return value
 
     async def capture(self, seconds: float) -> list[dict[str, Any]]:
-        return await capture_console_events(self.port, seconds)
+        return await capture_console_events(self.port, seconds, self.bundle)
 
 
 @contextlib.contextmanager
@@ -742,7 +768,7 @@ class AndroidDevice:
         self._check_connection()
         # Each CDP call carries its own Runtime events, so `console` needs no setup.
         assert self.port is not None, "AndroidDevice.page() needs an active connect()"
-        yield AndroidPage(self.port)
+        yield AndroidPage(self.port, self.bundle)
 
     def vault_identity(self, name: str | None, path: str | None) -> dict[str, Any]:
         return {"vaultName": name, "selectedVaultPath": path}
@@ -991,7 +1017,7 @@ async def cmd_pages(device: AndroidDevice, args: argparse.Namespace) -> int:
         targets = cdp_targets(evidence["cdpPort"])
     selected = None
     try:
-        selected = select_obsidian_page(targets)
+        selected = select_page(targets, device.bundle)
     except DeviceError as exc:
         # The full listing follows; every other command would stop here.
         print(str(exc).splitlines()[0], file=sys.stderr)
@@ -1009,7 +1035,7 @@ async def cmd_diagnose(device: AndroidDevice, args: argparse.Namespace) -> int:
 
     async with device.connect() as evidence:
         state = await in_vault(device, runtime)
-        page = select_obsidian_page(cdp_targets(evidence["cdpPort"]))
+        page = select_page(cdp_targets(evidence["cdpPort"]), device.bundle)
     selected = {"url": page["url"], "title": page.get("title"), **page_metadata(page)}
     print_json({**evidence, "page": selected, "runtime": state})
     if not state.get("vaultOpen"):
