@@ -235,11 +235,17 @@ RECENT_VAULTS_KEY = "mobile-recent-vaults"
 CURRENT_SELECTED_VAULT_JS = f"localStorage.getItem({json.dumps(SELECTED_VAULT_KEY)})"
 
 # The mark goes with the page, so a wait can tell the page it reloads from the next one.
-RELOAD_JS = "window.omdReloading = true; setTimeout(() => location.reload(), 300); null"
+RELOAD_JS = (
+    "(() => {"
+    "window.omdReloading = true;"
+    "setTimeout(() => location.reload(), 300);"
+    "return null;"
+    "})()"
+)
 
 # Return to the no-vault state (onboarding / vault chooser), as app.openVaultChooser does.
 CLOSE_VAULT_JS = (
-    f"localStorage.removeItem({json.dumps(SELECTED_VAULT_KEY)}); {RELOAD_JS}"
+    f"(localStorage.removeItem({json.dumps(SELECTED_VAULT_KEY)}), {RELOAD_JS})"
 )
 
 # Per-vault community-plugins trust flag ("Restricted Mode" off), keyed by the
@@ -250,13 +256,16 @@ CLOSE_VAULT_JS = (
 # localStorage after pressing Trust on-device.)
 TRUST_KEY_PREFIX = "enable-plugin-"
 
+# Obsidian's record of a vault's last startup, keyed by the vault's recorded path.
+LAST_STARTUP_KEY_SUFFIX = "-last-startup"
+
 
 def trust_vault_js(vault_path: str) -> str:
     return f'localStorage.setItem({json.dumps(TRUST_KEY_PREFIX + vault_path)}, "true")'
 
 
 def forget_vault_js(vault_path: str) -> str:
-    """JS that drops a (removed) vault from Obsidian's vault lists, and its trust flag."""
+    """JS that drops a (removed) vault from Obsidian's vault lists, and its own keys."""
     path = json.dumps(vault_path)
     return (
         "(() => {"
@@ -269,6 +278,7 @@ def forget_vault_js(vault_path: str) -> str:
         f"const registered = drop({json.dumps(EXTERNAL_VAULTS_KEY)});"
         f"const recent = drop({json.dumps(RECENT_VAULTS_KEY)});"
         f"localStorage.removeItem({json.dumps(TRUST_KEY_PREFIX)} + p);"
+        f"localStorage.removeItem(p + {json.dumps(LAST_STARTUP_KEY_SUFFIX)});"
         "return { forgot: p, registered, recent };"
         "})()"
     )

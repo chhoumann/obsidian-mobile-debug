@@ -67,7 +67,12 @@ class Page(Protocol):
         eval_timeout: float | None = None,
         await_promise: bool = True,
     ) -> Any:
-        """Evaluate JS; raise RuntimeError on a JS exception, TimeoutError on timeout."""
+        """Evaluate one JS expression, awaiting a promise it returns.
+
+        Wrap statements in a function that calls itself: Android would run them
+        as they are, but iOS evaluates ``await (<expr>)``. Raises RuntimeError on
+        a JS exception, TimeoutError on timeout.
+        """
         ...
 
     async def probe(

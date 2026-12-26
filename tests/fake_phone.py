@@ -13,13 +13,18 @@ when the page loaded.
 inspector page, AFC and the inspector lock on iOS; adb and the CDP page on
 Android. Vault policy, provisioning, socket discovery and the port forward
 run for real against the phone.
+
+The phone answers known snippets without running them, but first checks that both
+platforms could.
 """
 
 import contextlib
+import functools
 import hashlib
 import json
 import re
 import shlex
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -68,6 +73,7 @@ class FakePhone:
         return self.selected.rstrip("/").rsplit("/", 1)[-1]
 
     def ev(self, expr):
+        assert_runs_on_both_platforms(expr)
         if expr == device.VAULT_STATE_JS:
             if self.starting:
                 self.starting = False
@@ -120,6 +126,50 @@ class FakePhone:
         self.files = {
             f: data for f, data in self.files.items() if not f.startswith(path + "/")
         }
+
+
+class RecordingSession:
+    """Keeps what the iOS eval sends, and answers so that it finishes at once."""
+
+    def __init__(self):
+        self.sent = []
+
+    async def runtime_evaluate(self, expression, return_by_value):
+        self.sent.append(expression)
+        return '{"ok": "null"}'
+
+
+@functools.cache
+def assert_runs_on_both_platforms(expr):
+    """Parse ``expr`` in Node the way each platform sends it, without running it.
+
+    Android evaluates it as a script. The iOS wrapper builds a function around it,
+    which takes only a single expression.
+    """
+    if not shutil.which("node"):
+        return
+    session = RecordingSession()
+    with contextlib.suppress(StopIteration):  # nothing in it waits
+        ios._evaluate(session, expr).send(None)
+    script = f"""
+        const errors = {{}};
+        try {{ new (require("vm").Script)({json.dumps(expr)}); }}
+        catch (error) {{ errors.android = String(error); }}
+        const RealFunction = Function;
+        globalThis.window = globalThis;
+        globalThis.Function = function (body) {{
+            new RealFunction(body);
+            return () => null;
+        }};
+        {session.sent[0]};
+        setTimeout(() => {{
+            const {{ err }} = window.{ios.RESULT_TOKEN};
+            if (err) errors.ios = err.split("\\n")[0];
+            console.log(JSON.stringify(errors));
+        }});
+    """
+    errors = json.loads(subprocess.check_output(["node", "-e", script], text=True))
+    assert not errors, f"omd sends JavaScript that cannot run: {errors}\n{expr}"
 
 
 def _js_const(expr, name):

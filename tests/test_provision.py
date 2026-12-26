@@ -348,6 +348,8 @@ def test_forget_vault_js_removes_only_that_vault():
         "mobile-recent-vaults": json.dumps([other, scratch, "documents/notes"]),
         f"enable-plugin-{scratch}": "true",
         f"enable-plugin-{other}": "true",
+        f"{scratch}-last-startup": "{}",
+        f"{other}-last-startup": "{}",
     }
     script = f"""
         const store = new Map(Object.entries({json.dumps(before)}));
@@ -366,6 +368,10 @@ def test_forget_vault_js_removes_only_that_vault():
     assert json.loads(after["mobile-external-vaults"]) == [other]
     assert f"enable-plugin-{scratch}" not in after
     assert after[f"enable-plugin-{other}"] == "true"
+    assert f"{scratch}-last-startup" not in after, (
+        "the deleted scratch vault's startup record was left behind"
+    )
+    assert after[f"{other}-last-startup"] == "{}"
 
 
 def test_afc_vault_corresponds_requires_documents_parent():

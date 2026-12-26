@@ -411,8 +411,8 @@ async def ev(session: Any, expr: str, eval_timeout: float | None = None) -> Any:
     The bundled pymobiledevice3 throws ``KeyError: 'preview'`` on a JS ``null``
     and does not reliably await promises, so the expression is wrapped
     in an async runner, and the JSON-stringified result is
-    stashed on ``window.__omd_r`` and polled. This handles both bare expressions
-    and multi-statement probe files (they are wrapped in ``return await (...)``).
+    stashed on ``window.__omd_r`` and polled. ``expr`` must be one expression,
+    because the runner is ``return await (<expr>)``.
     """
     eval_timeout = timeout_seconds(eval_timeout)
     try:

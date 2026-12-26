@@ -364,7 +364,7 @@ async def restore_and_cleanup(
         result["undeleted"] = undeleted
         failures.append("scratch vault cleanup incomplete")
         return
-    # Deregister the removed vault (vault lists + trust flag).
+    # Deregister the removed vault (vault lists + its own keys).
     scratch_open_path = (summary.get("open") or {}).get("opened")
     if scratch_open_path:
         async with device.page() as page:
