@@ -4,8 +4,9 @@
 Obsidian has selected (localStorage), which files and vault dirs exist on
 disk, which plugins can load, whether Android's All files access is granted
 (without it Obsidian cannot open a selected shared-storage vault and stays on
-onboarding) and a vault still loading, when no vault is open yet but Obsidian
-has not settled either.
+onboarding), a vault still loading, when no vault is open yet but Obsidian
+has not settled either, and the vault menu, which lists the vaults that existed
+when the page loaded.
 
 ``FakeIOS`` and ``FakeAndroid`` subclass the real ``IOSDevice`` and
 ``AndroidDevice`` and replace only their transport primitives - the
@@ -53,6 +54,10 @@ class FakePhone:
         # Plugins whose code loads; enabling any other id leaves no instance.
         self.plugins = set(plugins)
         self.pid = "4242"
+        self.load()
+
+    def load(self):
+        self.menu = set(self.dirs)
 
     @property
     def vault_name(self):
@@ -70,11 +75,15 @@ class FakePhone:
             return {"settled": True, "name": self.vault_name, "path": self.selected}
         if expr == prov.CLOSE_VAULT_JS:
             self.selected = None
+            self.load()
             return None
         if expr == prov.RELOAD_JS:
+            self.load()
+            self.starting = True
             return None
         if "location.reload" in expr:  # open_vault_js: select the path and reload
             self.selected = _js_const(expr, "p")
+            self.load()
             return {"opened": self.selected}
         if "forgot:" in expr:
             return {"forgot": _js_const(expr, "p")}

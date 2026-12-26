@@ -50,6 +50,7 @@ NO_VAULT_MESSAGE = (
 # plugin before layoutReady races that startup pass and can leave it unloaded.
 VAULT_STATE_JS = f"""(() => {{
     const path = localStorage.getItem({json.dumps(prov.SELECTED_VAULT_KEY)});
+    if (window.omdReloading) return {{settled: false, name: null, path}};
     if (window.app) return {{settled: Boolean(window.app.workspace?.layoutReady), name: window.app.vault?.getName?.() ?? null, path}};
     const screen = document.querySelector(".mobile-onboarding-screen, .mobile-vault-chooser-screen");
     return {{settled: Boolean(screen), name: null, path}};

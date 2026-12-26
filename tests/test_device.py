@@ -9,6 +9,7 @@ import pytest
 from fake_phone import SCRATCH, FakeAndroid, FakePage, FakePhone
 
 from obsidian_mobile_debug import android, device
+from obsidian_mobile_debug import provision as prov
 from obsidian_mobile_debug.errors import DeviceError, OmdError
 from obsidian_mobile_debug.timeouts import Deadline
 
@@ -125,4 +126,26 @@ def test_a_vault_is_settled_only_once_its_workspace_and_plugins_loaded(page, set
     ).stdout
     assert json.loads(output)["settled"] is settled, (
         "omd would act on a vault whose workspace is still loading"
+    )
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="runs the page JavaScript in Node")
+@pytest.mark.parametrize(
+    "reload_js",
+    [prov.RELOAD_JS, prov.CLOSE_VAULT_JS, prov.open_vault_js("documents/scratch")],
+    ids=["reload", "close", "open"],
+)
+def test_a_page_about_to_reload_is_not_settled(reload_js):
+    script = f"""
+        globalThis.window = {{app: {{workspace: {{layoutReady: true}}}}}};
+        globalThis.localStorage = {{
+            getItem: () => null, setItem: () => {{}}, removeItem: () => {{}},
+        }};
+        globalThis.setTimeout = () => {{}};
+        {reload_js};
+        console.log(JSON.stringify({device.VAULT_STATE_JS}));
+    """
+    output = subprocess.check_output(["node", "-e", script], text=True)
+    assert json.loads(output)["settled"] is False, (
+        "omd would take the page it is reloading for the reloaded one"
     )
