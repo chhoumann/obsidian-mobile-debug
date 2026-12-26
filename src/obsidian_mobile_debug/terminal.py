@@ -23,6 +23,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from . import stopping
+
 
 def _have_terminal() -> bool:
     """Whether we may use the terminal: not when redirected or put in the background."""
@@ -64,7 +66,9 @@ class Command:
         """Wait for the command, passing keys and output between the terminals."""
         if self._primary is not None:
             self._relay(self._primary)
-        code = self.process.wait()
+        # Not process.wait(), which a stop signal cannot interrupt safely.
+        while (code := self.process.poll()) is None:
+            time.sleep(0.05)
         # Shells report a child killed by signal n as 128+n.
         return code if code >= 0 else 128 - code
 
@@ -91,9 +95,9 @@ class Command:
         keyboard, screen = sys.stdin.fileno(), sys.stdout.fileno()
         settings = termios.tcgetattr(keyboard)
         resized = signal.signal(signal.SIGWINCH, self._copy_size)
-        # Every key, Ctrl-C included, is for the command's own terminal.
-        tty.setraw(keyboard, termios.TCSANOW)
         try:
+            # Every key, Ctrl-C included, is for the command's own terminal.
+            tty.setraw(keyboard, termios.TCSANOW)
             sources = [keyboard, primary]
             last_words = None
             while True:
@@ -118,9 +122,11 @@ class Command:
                         return self._close()
                     _write(primary, keys)
         finally:
-            signal.signal(signal.SIGWINCH, resized)
-            with contextlib.suppress(termios.error):
-                termios.tcsetattr(keyboard, termios.TCSADRAIN, settings)
+            signals = stopping.active()
+            with signals.paused() if signals else contextlib.nullcontext():
+                signal.signal(signal.SIGWINCH, resized)
+                with contextlib.suppress(termios.error):
+                    termios.tcsetattr(keyboard, termios.TCSADRAIN, settings)
 
 
 def _read(terminal: int) -> bytes:

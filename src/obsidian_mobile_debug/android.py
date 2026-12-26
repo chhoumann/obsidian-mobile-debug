@@ -36,7 +36,6 @@ import re
 import shlex
 import shutil
 import struct
-import subprocess
 import sys
 import time
 import urllib.parse
@@ -46,6 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import children as subprocess
 from . import provision as prov
 from .commands import (
     cmd_eval,

@@ -17,7 +17,6 @@ import re
 import shlex
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -30,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import children as subprocess
 from .errors import OmdError
 from .paths import user_path
 from .timeouts import Deadline, timeout_seconds
