@@ -10,6 +10,7 @@ import json
 import shlex
 import threading
 import time
+from dataclasses import dataclass
 from http import HTTPStatus
 
 ADB_SCRIPT = """#!/bin/sh
@@ -90,6 +91,13 @@ OBSIDIAN_PAGE = {
 }
 
 
+@dataclass
+class Thrown:
+    """What an evaluation returns when the JavaScript throws."""
+
+    description: str
+
+
 @contextlib.contextmanager
 def cdp_server(evaluate, targets=(OBSIDIAN_PAGE,), listing_delay=0.0):
     """CDP targets whose Runtime.evaluate answers with ``evaluate(expression)``.
@@ -117,6 +125,9 @@ def cdp_server(evaluate, targets=(OBSIDIAN_PAGE,), listing_delay=0.0):
                 if request["method"] == "Runtime.evaluate":
                     value = evaluate(request["params"]["expression"])
                     result = {"result": {"type": "object", "value": value}}
+                    if isinstance(value, Thrown):
+                        details = {"exception": {"description": value.description}}
+                        result = {"exceptionDetails": details}
                 ws.send(json.dumps({"id": request["id"], "result": result}))
 
     with serve(handler, "127.0.0.1", 0, process_request=process_request) as server:

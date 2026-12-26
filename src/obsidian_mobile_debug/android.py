@@ -363,13 +363,25 @@ def discover_page_ws(port: int, timeout: float | None = None) -> tuple[str, str]
 
 
 # ---------- shared CDP eval ----------
-def _cdp_connect(ws_url: str, timeout: float | None = None) -> Any:
+@contextlib.asynccontextmanager
+async def _cdp_connect(ws_url: str, open_timeout: float | None = None):
     from websockets.asyncio.client import connect
+    from websockets.exceptions import WebSocketException
 
-    # Same loopback port as cdp_targets: never via a proxy.
-    return connect(
-        ws_url, max_size=None, open_timeout=timeout_seconds(timeout), proxy=None
-    )
+    try:
+        # Same loopback port as cdp_targets: never via a proxy.
+        async with connect(
+            ws_url,
+            max_size=None,
+            open_timeout=timeout_seconds(open_timeout),
+            proxy=None,
+        ) as ws:
+            yield ws
+    except WebSocketException as exc:
+        raise DeviceError(
+            f"Obsidian closed the connection ({exc}). It crashed, was closed or "
+            "reloaded; `adb logcat -d` shows which."
+        ) from exc
 
 
 async def ev(
