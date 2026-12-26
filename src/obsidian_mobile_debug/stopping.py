@@ -65,9 +65,7 @@ class Signals:
         cancelled task that ends in another one. Should the cancellation turn out
         not to be the end, as with a timeout, the timer tries again.
         """
-        current = sys.exception()
-        unwinding = current is not None and not isinstance(current, Exception)
-        if self._pending is not None and not unwinding:
+        if self._pending is not None and not _unwinding():
             raise SystemExit(128 + self._pending)
 
     @contextlib.contextmanager
@@ -89,6 +87,19 @@ class Signals:
             yield
         finally:
             self._armed = False
+
+
+def _unwinding() -> bool:
+    """Whether an exit or a cancellation is under way.
+
+    The cleanup it runs can be handling an ordinary exception of its own by now.
+    """
+    current = sys.exception()
+    while current:
+        if not isinstance(current, Exception):
+            return True
+        current = current.__context__
+    return False
 
 
 def _is_safe(frame: FrameType | None) -> bool:

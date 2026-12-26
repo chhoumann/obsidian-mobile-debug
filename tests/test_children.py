@@ -2,9 +2,12 @@
 
 import asyncio
 import contextlib
+import gc
+import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -103,3 +106,21 @@ def test_a_signal_during_a_cancellation_that_is_not_the_end_still_stops_omd():
         asyncio.run(work())
     assert excinfo.value.code == 128 + signal.SIGTERM
     assert not carried_on, "omd took the timeout's cancellation for its own exit"
+
+
+def test_a_slow_command_in_the_cleanup_does_not_replace_the_cancellation(caplog):
+    async def work():
+        try:
+            await asyncio.sleep(60)
+        finally:
+            children.run(python("import time; time.sleep(1)"))
+
+    with (
+        pytest.raises(SystemExit),
+        stop_signals() as signals,
+        signals.armed(),
+    ):
+        threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        asyncio.run(work())
+    gc.collect()  # asyncio reports a failed task once it is thrown away
+    assert "never retrieved" not in caplog.text
