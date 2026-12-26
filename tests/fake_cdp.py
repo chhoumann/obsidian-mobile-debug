@@ -7,6 +7,7 @@ with only the device itself simulated.
 
 import contextlib
 import json
+import shlex
 import threading
 import time
 from http import HTTPStatus
@@ -19,7 +20,10 @@ if [ "$1" = "devices" ]; then
 fi
 [ "$1" = "-s" ] && shift 2
 case "$1 $2" in
-  "shell pidof") echo 4242 ;;
+  "shell pidof")
+    failure="$OMD_FAKE_ADB_LOG.pidof$(grep -c 'shell pidof' "$OMD_FAKE_ADB_LOG")"
+    [ -e "$failure" ] && . "$failure"
+    [ -e "$OMD_FAKE_ADB_LOG.crashed" ] && exit 1; echo 4242 ;;
   "shell cat") echo "0000: @webview_devtools_remote_4242" ;;
   "forward tcp:0") echo "$OMD_FAKE_CDP_PORT" ;;
   "logcat -v")
@@ -47,6 +51,16 @@ class FakeAdb:
     def attach(self, *serials):
         self.monkeypatch.setenv(
             "OMD_FAKE_ADB_DEVICES", "".join(f"{s}\\tdevice\\n" for s in serials)
+        )
+
+    def crash_obsidian(self):
+        self.log.with_name(f"{self.log.name}.crashed").touch()
+
+    def fail_pidof(self, message="", *, code=1, call=None):
+        """Fail the ``call``-th ``pidof`` of this device, or else the next one."""
+        call = call or sum("shell pidof" in line for line in self.calls) + 1
+        self.log.with_name(f"{self.log.name}.pidof{call}").write_text(
+            f"printf %s {shlex.quote(message)} >&2; exit {code}\n"
         )
 
     def serve(self, port):

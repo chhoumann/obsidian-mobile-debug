@@ -18,3 +18,7 @@ class DeviceError(OmdError):
     Worth retrying while Obsidian reloads (a vault switch tears the page down),
     unlike a refusal such as a safety guard or lock contention.
     """
+
+
+class NoPageError(DeviceError):
+    """The app shows no page at all: it is closed, or reloading."""

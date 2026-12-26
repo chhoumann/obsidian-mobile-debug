@@ -49,10 +49,10 @@ from .device import (
     resolve_plugin_files,
     utc_now_iso,
 )
-from .errors import DeviceError, OmdError
+from .errors import DeviceError, NoPageError, OmdError
 from .paths import user_path
 from .provision import validate_segment
-from .timeouts import timeout_seconds
+from .timeouts import timeout_seconds, waiting
 
 DEFAULT_BUNDLE = "md.obsidian"
 RESULT_TOKEN = "__omd_r"
@@ -63,8 +63,17 @@ CLOSED_PAGE_POLL_SECONDS = 0.1
 # Every app announces itself and lists its pages within 0.4s of connecting, except
 # a suspended one, which may never answer.
 APP_LISTING_SECONDS = 1.0
+# How long Obsidian may show no page before it counts as closed: one that is starting
+# connects first and lists its page later. v0.3.0 always looked for this long.
+NO_PAGE_SECONDS = 3.0
 DEVICE_HINT = (
     "Unlock the phone, trust this computer, and confirm it is connected over USB."
+)
+OPEN_APP_HINT = "Unlock the phone and open the app."
+# Counted from the previous session, as pymobiledevice3 documents and an iPhone showed.
+CONNECT_HINT = (
+    "An iPhone can take about 10 seconds to accept a new connection. "
+    "This is taking longer: unlock the phone and open the app."
 )
 
 T = TypeVar("T")
@@ -133,14 +142,15 @@ def plugin_dir_for(vault_path: str, plugin: str) -> str:
 
 
 # ---------- bounded usbmux requests ----------
-async def bounded(awaitable: Awaitable[T], what: str) -> T:
+async def bounded(awaitable: Awaitable[T], what: str, hint: str = DEVICE_HINT) -> T:
     timeout = timeout_seconds()
     try:
-        async with asyncio.timeout(timeout):
-            return await awaitable
+        with waiting(f"a reply from {what}", hint):
+            async with asyncio.timeout(timeout):
+                return await awaitable
     except TimeoutError as exc:
         raise DeviceError(
-            f"{what} got no reply before the request timed out. {DEVICE_HINT}"
+            f"{what} got no reply before the request timed out. {hint}"
         ) from exc
 
 
@@ -229,7 +239,7 @@ def _inspector(lockdown: Any) -> Any:
     class Inspector(WebinspectorService):
         # get_open_application_pages(timeout) sleeps for the entire argument.
         # Observe what the phone reports instead: wait for the wanted app as long
-        # as it takes, and for the others only while they may still answer.
+        # as it takes to answer, and for the others only while they may still.
         listed = False
         changed = asyncio.Event()
 
@@ -245,7 +255,7 @@ def _inspector(lockdown: Any) -> Any:
                 raise DeviceError("Web Inspector is not connected.")
             receiver.add_done_callback(lambda _: self.changed.set())
             await self._get_connected_applications()
-            deadline = None
+            settling = None
             while True:
                 if receiver.done():
                     await receiver
@@ -258,14 +268,18 @@ def _inspector(lockdown: Any) -> Any:
                     for key, app in self.connected_application.items()
                     if app_matches_bundle(app, bundle)
                 }
-                if wanted and not silent:
+                found = any(self.application_pages.get(key) for key in wanted)
+                if found and not silent:
                     break
-                if self.listed and deadline is None:
-                    deadline = asyncio.get_running_loop().time() + APP_LISTING_SECONDS
+                if not self.listed or wanted & silent:
+                    settling = None
+                elif settling is None:
+                    settling = asyncio.get_running_loop().time()
                 self.changed.clear()
+                patience = APP_LISTING_SECONDS if found else NO_PAGE_SECONDS
                 try:
                     async with asyncio.timeout_at(
-                        None if wanted & silent else deadline
+                        None if settling is None else settling + patience
                     ):
                         await self.changed.wait()
                 except TimeoutError:
@@ -286,7 +300,7 @@ def _inspector(lockdown: Any) -> Any:
 @contextlib.asynccontextmanager
 async def connected_inspector(lockdown: Any):
     inspector = _inspector(lockdown=lockdown)
-    await bounded(inspector.connect(), "Web Inspector")
+    await bounded(inspector.connect(), "Web Inspector", CONNECT_HINT)
     try:
         async with inspector:
             yield inspector
@@ -299,7 +313,7 @@ async def inspector_session(lockdown: Any, bundle: str):
     """One inspector session on the bundle's page; the caller holds the inspector lock."""
     async with connected_inspector(lockdown) as inspector:
         target, session = await bounded(
-            open_session(inspector, bundle), "Web Inspector"
+            open_session(inspector, bundle), "the app's page", OPEN_APP_HINT
         )
         try:
             yield target, session
@@ -322,7 +336,7 @@ async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
     pages = await inspector.pages(bundle)
     matching = [page for page in pages if app_matches_bundle(page.application, bundle)]
     if not matching:
-        raise DeviceError(
+        raise NoPageError(
             f"No inspectable page for bundle {bundle!r}. Unlock the phone, open the app, and "
             "enable Settings > Apps > Safari > Advanced > Web Inspector.\n"
             f"Pages seen: {[str(page) for page in pages]}"
@@ -416,8 +430,9 @@ async def ev(session: Any, expr: str, eval_timeout: float | None = None) -> Any:
     """
     eval_timeout = timeout_seconds(eval_timeout)
     try:
-        async with asyncio.timeout(eval_timeout):
-            return await _evaluate(session, expr)
+        with waiting("the JavaScript to finish"):
+            async with asyncio.timeout(eval_timeout):
+                return await _evaluate(session, expr)
     except TimeoutError as exc:
         if eval_timeout is None:
             raise
@@ -537,6 +552,7 @@ class IOSDevice:
     """An iPhone over usbmux: Web Inspector for the page, AFC for vault files."""
 
     platform = "ios"
+    wait_hint = CONNECT_HINT
 
     def __init__(self, lockdown: Any, bundle: str):
         self.lockdown = lockdown
@@ -793,7 +809,9 @@ async def cmd_pages(device: IOSDevice, args: argparse.Namespace) -> int:
         device.connect(),
         connected_inspector(device.lockdown) as inspector,
     ):
-        pages = await bounded(inspector.pages(device.bundle), "Web Inspector")
+        pages = await bounded(
+            inspector.pages(device.bundle), "the app's page list", OPEN_APP_HINT
+        )
         if args.json:
             print_json([str(page) for page in pages])
             return 0
@@ -802,7 +820,7 @@ async def cmd_pages(device: IOSDevice, args: argparse.Namespace) -> int:
             print(f"{page.page.id_}: {page}", flush=True)
         try:
             target, session = await bounded(
-                open_session(inspector, device.bundle), "Web Inspector"
+                open_session(inspector, device.bundle), "the app's page", OPEN_APP_HINT
             )
         except DeviceError as exc:
             print(exc, file=sys.stderr)

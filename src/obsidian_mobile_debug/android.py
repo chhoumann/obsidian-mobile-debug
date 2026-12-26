@@ -35,6 +35,7 @@ import posixpath
 import re
 import shlex
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -56,6 +57,7 @@ from .commands import (
 )
 from .device import (
     NO_VAULT_MESSAGE,
+    UNSTICK_HINT,
     choose_device,
     guard_real_vault,
     in_vault,
@@ -68,7 +70,7 @@ from .device import (
 from .errors import DeviceError, OmdError
 from .paths import user_path
 from .provision import validate_segment
-from .timeouts import Deadline, timeout_seconds
+from .timeouts import Deadline, timeout_seconds, waiting
 
 ALL_FILES_ACCESS_OP = "MANAGE_EXTERNAL_STORAGE"
 DEVICE_HINT = (
@@ -202,7 +204,10 @@ def _adb_errors(args: list[str]) -> Generator[None]:
     """Name the fix when adb is missing, hangs or refuses a command."""
     command = " ".join(args)
     try:
-        yield
+        with waiting(
+            f"`adb {command[:80]}`", "If the device is stuck, try `adb reconnect`."
+        ):
+            yield
     except FileNotFoundError as exc:
         raise DeviceError(
             f"adb not found ({adb_bin()!r}). `omd android doctor` shows how to install it; "
@@ -236,6 +241,11 @@ def run_adb(
         )
 
 
+def is_listening(port: int) -> bool:
+    with socket.socket() as sock:
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
 def open_device(args: argparse.Namespace) -> AndroidDevice:
     """The one Android device this command targets."""
     attached = parse_adb_devices(run_adb(["devices"]).stdout)
@@ -254,6 +264,7 @@ def open_device(args: argparse.Namespace) -> AndroidDevice:
     )
 
 
+@waiting("the list of Obsidian's pages", UNSTICK_HINT)
 def cdp_targets(port: int, timeout: float | None = None) -> list[dict[str, Any]]:
     """Every DevTools target of the app.
 
@@ -382,27 +393,28 @@ async def _evaluate(
     events: list[dict[str, Any]] | None = None,
 ) -> Any:
     try:
-        async with asyncio.timeout(deadline.remaining()):
-            if events is not None:
-                await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
-                await _receive(ws, 1, events)
-            request_id = 1 if events is None else 2
-            await ws.send(
-                json.dumps(
-                    {
-                        "id": request_id,
-                        "method": "Runtime.evaluate",
-                        "params": {
-                            "expression": expr,
-                            "returnByValue": True,
-                            "awaitPromise": await_promise,
-                            "allowUnsafeEvalBlockedByCSP": True,
-                            "userGesture": True,
-                        },
-                    }
+        with waiting("the JavaScript to finish"):
+            async with asyncio.timeout(deadline.remaining()):
+                if events is not None:
+                    await ws.send(json.dumps({"id": 1, "method": "Runtime.enable"}))
+                    await _receive(ws, 1, events)
+                request_id = 1 if events is None else 2
+                await ws.send(
+                    json.dumps(
+                        {
+                            "id": request_id,
+                            "method": "Runtime.evaluate",
+                            "params": {
+                                "expression": expr,
+                                "returnByValue": True,
+                                "awaitPromise": await_promise,
+                                "allowUnsafeEvalBlockedByCSP": True,
+                                "userGesture": True,
+                            },
+                        }
+                    )
                 )
-            )
-            result = await _receive(ws, request_id, events)
+                result = await _receive(ws, request_id, events)
     except TimeoutError as exc:
         if deadline.seconds is None:
             raise
@@ -595,6 +607,7 @@ class AndroidDevice:
     """One adb serial: CDP for the page, adb shell/push for vault files."""
 
     platform = "android"
+    wait_hint = UNSTICK_HINT
 
     def __init__(
         self,
@@ -612,6 +625,8 @@ class AndroidDevice:
         self.requested_port = port
         self.vault_root = vault_root
         self.port: int | None = None
+        self.pid: int | None = None
+        self.socket = ""
 
     def run_adb(
         self, args: list[str], *, check: bool = True
@@ -630,6 +645,21 @@ class AndroidDevice:
     def adb_out(self, args: list[str], *, check: bool = True) -> str:
         return self.run_adb(args, check=check).stdout.strip()
 
+    def _app_pids(self) -> list[str]:
+        pidof = self.run_adb(["shell", "pidof", shlex.quote(self.bundle)], check=False)
+        problem = pidof.stderr.strip()
+        # Only a plain exit 1 is pidof's own "no match". When the device drops out
+        # meanwhile, adb exits 255, often without a word.
+        if pidof.returncode and (pidof.returncode != 1 or problem):
+            # A phone may come back; an emulator whose own port closed cannot.
+            emulator = re.fullmatch(r"emulator-(\d+)", self.serial)
+            gone = emulator and not is_listening(int(emulator[1]))
+            raise (OmdError if gone else DeviceError)(
+                f"Could not check on {self.serial} whether {self.bundle} is running: "
+                f"{problem or f'adb stopped with exit code {pidof.returncode}'}"
+            )
+        return pidof.stdout.split()
+
     def discover_socket(self) -> tuple[str, int]:
         """Find the app WebView's devtools unix socket and its pid.
 
@@ -637,7 +667,7 @@ class AndroidDevice:
         fall back to constructing the name from ``pidof`` when the socket table is
         unreadable (some devices restrict it).
         """
-        pids = self.adb_out(["shell", "pidof", shlex.quote(self.bundle)]).split()
+        pids = self._app_pids()
         if not pids:
             raise DeviceError(
                 f"{self.bundle} is not running on {self.serial}. Launch Obsidian, then retry.\n"
@@ -671,15 +701,33 @@ class AndroidDevice:
             raise DeviceError(
                 f"adb did not report the forwarded CDP port: {output!r}"
             ) from exc
-        self.port = port
+        self.port, self.pid, self.socket = port, pid, socket
         try:
             yield {"serial": self.serial, "pid": pid, "cdpPort": port}
         finally:
-            self.port = None
+            self.port = self.pid = None
             self.run_adb(forward_remove_command(port), check=False)
+
+    def _check_connection(self) -> None:
+        """Refuse an Obsidian that is gone, and repair a forward that is."""
+        assert self.port is not None
+        # The forward leads to this process only, so once it is gone no wait helps.
+        if str(self.pid) not in self._app_pids():
+            raise OmdError(
+                f"Obsidian stopped running on {self.serial}. If a plugin crashed it, "
+                + (
+                    # The emulator is erased by the time anyone reads this.
+                    "Android's log shows why; omd saves it when a run fails."
+                    if self.disposable
+                    else f"Android's log shows why:\n  adb -s {self.serial} logcat -d"
+                )
+            )
+        # adb drops the forward when the device reconnects. Repeating it is harmless.
+        self.run_adb(forward_command(self.port, self.socket))
 
     @contextlib.asynccontextmanager
     async def page(self, *, console: bool = False):
+        self._check_connection()
         # Each CDP call carries its own Runtime events, so `console` needs no setup.
         assert self.port is not None, "AndroidDevice.page() needs an active connect()"
         yield AndroidPage(self.port)
@@ -867,20 +915,24 @@ class AndroidDevice:
     def _until(self, attempt: Callable[[], Any]) -> Any:
         """The first result of ``attempt`` that is not a reason to try again."""
         deadline = Deadline()
-        while isinstance(result := attempt(), str):
-            if deadline.expired():
-                raise DeviceError(
-                    f"Obsidian was not alone on screen on {self.serial} within "
-                    f"{deadline.seconds}s; the screen has {result}.\n"
-                    + (
-                        "The machine may be overloaded; retry when it is less busy."
-                        if self.disposable
-                        else "Unlock the device and open Obsidian, then retry:\n"
-                        f"  adb -s {self.serial} shell am start "
-                        f"-n {self.bundle}/.MainActivity"
+        result: Any = "nothing yet"
+        with waiting(
+            lambda: f"Obsidian to be alone on screen (it has {result})", UNSTICK_HINT
+        ):
+            while isinstance(result := attempt(), str):
+                if deadline.expired():
+                    raise DeviceError(
+                        f"Obsidian was not alone on screen on {self.serial} within "
+                        f"{deadline.seconds}s; the screen has {result}.\n"
+                        + (
+                            "The machine may be overloaded; retry when it is less busy."
+                            if self.disposable
+                            else "Unlock the device and open Obsidian, then retry:\n"
+                            f"  adb -s {self.serial} shell am start "
+                            f"-n {self.bundle}/.MainActivity"
+                        )
                     )
-                )
-            time.sleep(deadline.delay(0.5))
+                time.sleep(deadline.delay(0.5))
         return result
 
     async def provision_vault(

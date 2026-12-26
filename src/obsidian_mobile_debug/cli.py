@@ -581,10 +581,11 @@ opens your shell. Exits with the command's exit code.""",
 
 def main(argv: list[str] | None = None) -> int:
     from .errors import OmdError
-    from .timeouts import operation_timeout
+    from .timeouts import json_output, operation_timeout
 
     args = build_parser().parse_args(argv)
-    token = operation_timeout.set(getattr(args, "timeout", None))
+    timeout_token = operation_timeout.set(getattr(args, "timeout", None))
+    json_token = json_output.set(getattr(args, "json", False))
     try:
         if args.platform == "ios":
             from . import ios
@@ -602,7 +603,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     finally:
-        operation_timeout.reset(token)
+        operation_timeout.reset(timeout_token)
+        json_output.reset(json_token)
 
 
 if __name__ == "__main__":

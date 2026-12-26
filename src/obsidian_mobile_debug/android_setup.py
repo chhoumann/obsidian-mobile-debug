@@ -32,7 +32,7 @@ from typing import Any
 
 from .errors import OmdError
 from .paths import user_path
-from .timeouts import Deadline, timeout_seconds
+from .timeouts import Deadline, timeout_seconds, waiting
 
 COMMANDLINE_TOOLS_VERSION = "23.0"
 COMMANDLINE_TOOLS_REVISION = "16111833"
@@ -276,17 +276,18 @@ def run(
     timeout = timeout_seconds(timeout)
     rendered = [str(part) for part in command]
     try:
-        return subprocess.run(
-            rendered,
-            env=env,
-            check=check,
-            timeout=timeout,
-            input=input_text,
-            text=True,
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
+        with waiting(f"{Path(rendered[0]).name} to finish"):
+            return subprocess.run(
+                rendered,
+                env=env,
+                check=check,
+                timeout=timeout,
+                input=input_text,
+                text=True,
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
     except OSError as exc:
         raise SetupError(cannot_run(rendered[0], exc)) from exc
     except subprocess.TimeoutExpired as exc:
@@ -312,6 +313,7 @@ def _validate_download_url(url: str) -> None:
         raise SetupError(f"Refusing untrusted Android setup download URL: {url!r}")
 
 
+@waiting("a download")
 def _download(url: str, destination: Path) -> None:
     _validate_download_url(url)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -432,7 +434,8 @@ def sdk_lock(state_dir: Path) -> Generator[None]:
 
     state_dir.mkdir(parents=True, exist_ok=True)
     with (state_dir / "sdk.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        with waiting("another omd to finish installing the SDK"):
+            fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
 
@@ -760,6 +763,7 @@ def _adb_text(
     )
 
 
+@waiting("the emulator to connect to adb")
 def wait_for_adb(adb: Path, serial: str, timeout: float | None) -> None:
     deadline = Deadline(timeout)
     while not deadline.expired():
@@ -774,6 +778,7 @@ def wait_for_adb(adb: Path, serial: str, timeout: float | None) -> None:
     )
 
 
+@waiting("the container to connect to adb")
 def connect_container_adb(config: SetupConfig, adb: Path) -> None:
     deadline = Deadline(config.adb_timeout)
     while not deadline.expired():
@@ -1270,6 +1275,7 @@ def _running_avd(adb: Path, serial: str) -> str | None:
     return name.splitlines()[0].strip() if name else None
 
 
+@waiting("Obsidian to install and open")
 def install_and_launch(
     config: SetupConfig,
     adb: Path,
@@ -1343,6 +1349,7 @@ def sandboxed_renderer_pid(services: str, bundle: str, app_uid: int) -> int | No
     return None
 
 
+@waiting("Obsidian to start its page process")
 def wait_for_sandboxed_renderer(
     config: SetupConfig,
     adb: Path,
@@ -1416,6 +1423,7 @@ def verify_android_sandbox(
     }
 
 
+@waiting("Obsidian to stay up without a restart")
 def verify_cdp_runtime(
     config: SetupConfig,
     adb: Path,

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 from collections.abc import Awaitable, Callable
@@ -23,10 +24,11 @@ from typing import Any, Protocol
 from websockets.exceptions import WebSocketException
 
 from . import provision as prov
-from .errors import DeviceError, OmdError
-from .timeouts import Deadline
+from .errors import DeviceError, NoPageError, OmdError
+from .timeouts import Deadline, waiting
 
 RECONNECT_POLL_SECONDS = 2.0
+UNSTICK_HINT = "Unlock the device and open Obsidian. If it is frozen, force-quit it and open it again."
 
 # What a page read raises while Obsidian reloads: retried until the deadline.
 # Refusals (a plain OmdError), SystemExit and KeyboardInterrupt are never retried.
@@ -90,6 +92,8 @@ class Device(Protocol):
     """A phone or emulator running Obsidian."""
 
     platform: str
+    # What helps when Obsidian takes long to answer.
+    wait_hint: str
 
     def connect(self) -> AbstractAsyncContextManager[Any]:
         """Hold the device for one command (iOS: the inspector lock, Android: a
@@ -257,43 +261,60 @@ async def in_vault(
     ``expected`` is a vault name, None for "no vault open", or ANY_VAULT for
     whatever Obsidian settles on. A vault switch is a page reload: the page
     dies and a new one appears seconds later, so pages are reopened and
-    transport errors retried until the expected vault reports open. Errors
-    raised by ``body`` itself propagate - only pre-match failures are retried.
+    transport errors retried until the expected vault reports open. Without a
+    switch to wait out (ANY_VAULT), an app that shows no page is closed, which
+    only the user can change. Errors raised by ``body`` itself propagate - only
+    pre-match failures are retried.
     The caller must hold ``device.connect()``.
     """
+    if expected is ANY_VAULT:
+        goal, gave_up = (
+            "Obsidian to finish starting",
+            "Obsidian did not finish starting",
+        )
+    elif expected is None:
+        goal, gave_up = (
+            "Obsidian to close its vault",
+            "Obsidian did not close its vault",
+        )
+    else:
+        goal = f"vault {expected!r} to open"
+        gave_up = f"Vault {expected!r} did not open"
     deadline = Deadline()
-    last_attempt = ""
-    while True:
-        matched = False
-        try:
-            async with device.page(console=console) as page:
-                identity = await read_vault_state(
-                    device, page, eval_timeout=deadline.remaining()
-                )
-                if identity is None:
-                    last_attempt = "Obsidian is starting"
-                elif expected is ANY_VAULT or identity["vaultName"] == expected:
-                    matched = True
-                    return await body(page, identity)
-                else:
-                    last_attempt = f"open vault is {identity['vaultName']!r}"
-        except TRANSIENT_ERRORS as exc:
-            if matched:
-                raise
-            last_attempt = str(exc) or type(exc).__name__
-        if deadline.expired():
-            if expected is ANY_VAULT:
-                target = "Obsidian did not finish starting"
-            elif expected is None:
-                target = "Obsidian did not close its vault"
-            else:
-                target = f"Vault {expected!r} did not open"
-            raise DeviceError(
-                f"{target} within {deadline.seconds}s.\n"
-                f"Last attempt: {last_attempt}\n"
-                "The app may be showing onboarding or the vault chooser - check the device screen."
+    last_attempt = "Obsidian has not answered"
+    with contextlib.ExitStack() as notice:
+        notice.enter_context(
+            waiting(
+                lambda: f"{goal} ({last_attempt.splitlines()[0].rstrip('.')})",
+                device.wait_hint,
             )
-        await asyncio.sleep(deadline.delay(RECONNECT_POLL_SECONDS))
+        )
+        while True:
+            matched = False
+            try:
+                async with device.page(console=console) as page:
+                    identity = await read_vault_state(
+                        device, page, eval_timeout=deadline.remaining()
+                    )
+                    if identity is None:
+                        last_attempt = "Obsidian is starting"
+                    elif expected is ANY_VAULT or identity["vaultName"] == expected:
+                        matched = True
+                        notice.close()  # what follows is the body's own time
+                        return await body(page, identity)
+                    else:
+                        last_attempt = f"open vault is {identity['vaultName']!r}"
+            except TRANSIENT_ERRORS as exc:
+                if matched or (expected is ANY_VAULT and isinstance(exc, NoPageError)):
+                    raise
+                last_attempt = str(exc) or type(exc).__name__
+            if deadline.expired():
+                raise DeviceError(
+                    f"{gave_up} within {deadline.seconds}s.\n"
+                    f"Last attempt: {last_attempt}\n"
+                    "The app may be showing onboarding or the vault chooser - check the device screen."
+                )
+            await asyncio.sleep(deadline.delay(RECONNECT_POLL_SECONDS))
 
 
 async def _identity(_page: Page, identity: dict[str, Any]) -> dict[str, Any]:

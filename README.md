@@ -95,7 +95,7 @@ Docs: https://tools.obsidian.guide/obsidian-mobile-debug.md
    before running another omd command.
 8. If Obsidian crashes, check the device's own reports.
    iOS:     uvx pymobiledevice3 crash ls   (look for JetsamEvent)
-   Android: adb logcat -d -b crash         (run before `omd android logs`,
+   Android: adb logcat -d                  (run before `omd android logs`,
             which clears the log)
 9. Write a probe, a .js file that returns {ok: false} while the bug exists:
    one async IIFE with no semicolon after the final ().
@@ -310,7 +310,7 @@ Run each as `omd ios <command>` or `omd android <command>`, and add `--help` to 
 | `screenshot <file>` | Android | Save the screen as a PNG while it shows only Obsidian. |
 | `setup` | Android | Create an emulator with Obsidian that keeps running. |
 
-Device operations and evaluations wait without a default deadline. Pass `--timeout SECONDS` to limit each operation or wait, or press Ctrl+C to cancel. For `verify`, `--probe-timeout SECONDS` overrides that limit for each probe.
+Device operations and evaluations wait without a default deadline. Pass `--timeout SECONDS` to limit each operation or wait, or press Ctrl+C to cancel. A wait of more than 15 seconds says on stderr what it is for. For `verify`, `--probe-timeout SECONDS` overrides that limit for each probe.
 
 With several devices attached, pass `--device` or set `OMD_DEVICE` to an iPhone UDID or adb serial. Android also reads `ANDROID_SERIAL`. If you name none, `omd` lists them and stops.
 
