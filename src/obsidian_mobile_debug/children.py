@@ -1,11 +1,13 @@
 """The parts of ``subprocess`` omd uses, with a ``run`` that a stop signal can end.
 
 ``subprocess.run`` blocks inside code that a signal must not interrupt (see
-``stopping``). This one waits in a loop of its own instead.
+``stopping``). This one waits in a loop of its own instead. It also ends what the
+command has started: ``sdkmanager``, for one, is a script around the real installer.
 """
 
 from __future__ import annotations
 
+import signal
 import subprocess
 from collections.abc import Sequence
 from subprocess import (
@@ -21,6 +23,7 @@ from time import monotonic
 from typing import Any
 
 from .stopping import RETRY_SECONDS, Signals, active
+from .terminal import end_session
 
 __all__ = [
     "DEVNULL",
@@ -32,6 +35,10 @@ __all__ = [
     "TimeoutExpired",
     "run",
 ]
+
+
+# A killed process is gone at once, unless the kernel itself is stuck.
+KILL_SECONDS = 1.0
 
 
 def run(command: Sequence[Any], **options: Any) -> CompletedProcess[Any]:
@@ -55,10 +62,10 @@ def _run(
 ) -> CompletedProcess[Any]:
     if capture_output:
         options |= {"stdout": PIPE, "stderr": PIPE}
-    if input is not None:
-        options["stdin"] = PIPE
+    # In a session of its own a command cannot read from our terminal.
+    options["stdin"] = DEVNULL if input is None else PIPE
     end = None if timeout is None else monotonic() + timeout
-    with Popen(command, **options) as process:
+    with Popen(command, start_new_session=True, **options) as process:
         while True:
             left = RETRY_SECONDS if end is None else max(0.0, end - monotonic())
             try:
@@ -66,11 +73,11 @@ def _run(
                 break
             except TimeoutExpired as exc:
                 input = None
-                if signals.pending:
-                    process.kill()
+                late = end is not None and monotonic() >= end
+                if signals.pending or late:
+                    end_session(process, KILL_SECONDS, (signal.SIGKILL,))
                     signals.exit_if_pending()
-                if end is not None and monotonic() >= end:
-                    process.kill()
+                if late:
                     raise TimeoutExpired(command, timeout or 0.0, exc.output) from None
     result = CompletedProcess(command, process.returncode, output, errors)
     if check:

@@ -55,13 +55,19 @@ class Signals:
         self._retry(signal.SIGALRM, frame)
 
     def _retry(self, _signum: int, frame: FrameType | None) -> None:
-        # Once omd is on its way out, another exception would only cut that short.
-        leaving = isinstance(sys.exception(), SystemExit)
-        if self._armed and not leaving and _is_safe(frame):
+        if self._armed and _is_safe(frame):
             self.exit_if_pending()
 
     def exit_if_pending(self) -> None:
-        if self._pending is not None:
+        """Leave, unless omd is leaving already or asyncio is cancelling a task.
+
+        Raising again would take the place of that exception, and asyncio reports a
+        cancelled task that ends in another one. Should the cancellation turn out
+        not to be the end, as with a timeout, the timer tries again.
+        """
+        current = sys.exception()
+        unwinding = current is not None and not isinstance(current, Exception)
+        if self._pending is not None and not unwinding:
             raise SystemExit(128 + self._pending)
 
     @contextlib.contextmanager

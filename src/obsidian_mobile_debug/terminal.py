@@ -126,7 +126,9 @@ class Command:
             with signals.paused() if signals else contextlib.nullcontext():
                 signal.signal(signal.SIGWINCH, resized)
                 with contextlib.suppress(termios.error):
-                    termios.tcsetattr(keyboard, termios.TCSADRAIN, settings)
+                    # Not TCSADRAIN: on macOS that waits until the output has been
+                    # read, and a signal meanwhile would leave the terminal raw.
+                    termios.tcsetattr(keyboard, termios.TCSANOW, settings)
 
 
 def _read(terminal: int) -> bytes:

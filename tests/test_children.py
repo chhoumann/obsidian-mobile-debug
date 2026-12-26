@@ -1,5 +1,6 @@
 """``children.run`` behaves like ``subprocess.run`` while omd listens for signals."""
 
+import asyncio
 import contextlib
 import signal
 import subprocess
@@ -78,3 +79,27 @@ def test_a_signal_is_not_forgotten_when_the_command_it_hits_fails():
         carried_on = True
     assert excinfo.value.code == 128 + signal.SIGTERM
     assert not carried_on, "omd forgot the signal"
+
+
+def test_a_signal_during_a_cancellation_that_is_not_the_end_still_stops_omd():
+    carried_on = False
+
+    async def work():
+        nonlocal carried_on
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(0.05):
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    signal.raise_signal(signal.SIGTERM)
+        await asyncio.sleep(1)
+        carried_on = True
+
+    with (
+        pytest.raises(SystemExit) as excinfo,
+        stop_signals() as signals,
+        signals.armed(),
+    ):
+        asyncio.run(work())
+    assert excinfo.value.code == 128 + signal.SIGTERM
+    assert not carried_on, "omd took the timeout's cancellation for its own exit"

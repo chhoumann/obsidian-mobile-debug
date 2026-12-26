@@ -65,12 +65,13 @@ BOOT_TIMEOUT = 600.0
 BOOT_POLL_SECONDS = 2.0
 # For a process or a port that should answer at once.
 STOP_TIMEOUT = 30.0
-# The emulator exits about 2s after SIGTERM, but ignores it early in its boot. Its disk
-# is about to be deleted, so killing it loses nothing, and waiting longer could: a job
-# runner that gives omd 10s to stop would kill it first and orphan the emulator.
-EMULATOR_STOP_TIMEOUT = 5.0
-# What `docker stop` gives a process to finish after SIGTERM.
-COMMAND_TIMEOUT = 10.0
+# `docker stop` and others give omd 10s before they kill it, which would orphan the
+# emulator. So the user's command and then the emulator have to be gone before that,
+# even when both ignore SIGTERM.
+COMMAND_TIMEOUT = 5.0
+# It exits about 2s after SIGTERM, but ignores it early in its boot. Its disk is about
+# to be deleted, so killing it loses nothing.
+EMULATOR_STOP_TIMEOUT = 4.0
 
 
 class Progress:

@@ -136,14 +136,17 @@ def test_a_stop_signal_while_booting_erases_the_emulator(sdk, tmp_path):
     assert_nothing_left(sdk, tmp_path)
 
 
-def test_an_emulator_that_ignores_sigterm_does_not_hold_up_the_stop(sdk, tmp_path):
-    # As the real one does during the first seconds of its boot.
+def test_a_stop_is_done_before_a_job_runner_loses_patience(sdk, obsidian, tmp_path):
+    # The real emulator ignores SIGTERM during the first seconds of its boot.
     (sdk.state / "emulator-ignores-sigterm").touch()
-    (sdk.state / "signal-during-boot").touch()
-    started = time.monotonic()
+    stopped = tmp_path / "stopped"
+    script = (
+        f"trap '' TERM; kill -TERM $PPID; date +%s > {stopped}; sleep 300; sleep 300"
+    )
     with pytest.raises(SystemExit):
-        run_in_emulator(sdk, "true")
-    assert time.monotonic() - started < 10, "a job runner would have killed omd by now"
+        run_in_emulator(sdk, "sh", "-c", script)
+    took = time.time() - int(stopped.read_text())
+    assert took < 10, f"omd took {took:.0f}s, and a runner may kill it after 10"
     assert_nothing_left(sdk, tmp_path)
 
 
