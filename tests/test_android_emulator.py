@@ -140,13 +140,11 @@ def test_a_stop_is_done_before_a_job_runner_loses_patience(sdk, obsidian, tmp_pa
     # The real emulator ignores SIGTERM during the first seconds of its boot.
     (sdk.state / "emulator-ignores-sigterm").touch()
     stopped = tmp_path / "stopped"
-    script = (
-        f"trap '' TERM; kill -TERM $PPID; date +%s > {stopped}; sleep 300; sleep 300"
-    )
+    script = f"trap '' TERM; kill -TERM $PPID; touch {stopped}; sleep 300; sleep 300"
     with pytest.raises(SystemExit):
         run_in_emulator(sdk, "sh", "-c", script)
-    took = time.time() - int(stopped.read_text())
-    assert took < 10, f"omd took {took:.0f}s, and a runner may kill it after 10"
+    took = time.time() - stopped.stat().st_mtime
+    assert took < 10, f"omd took {took:.1f}s, and a runner may kill it after 10"
     assert_nothing_left(sdk, tmp_path)
 
 
