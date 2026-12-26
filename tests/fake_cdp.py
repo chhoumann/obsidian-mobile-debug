@@ -19,7 +19,7 @@ if [ "$1" = "devices" ]; then
 fi
 [ "$1" = "-s" ] && shift 2
 case "$1 $2" in
-  "shell pidof") echo 4242 ;;
+  "shell pidof") [ -e "$OMD_FAKE_ADB_LOG.crashed" ] && exit 1; echo 4242 ;;
   "shell cat") echo "0000: @webview_devtools_remote_4242" ;;
   "forward tcp:0") echo "$OMD_FAKE_CDP_PORT" ;;
   "logcat -v")
@@ -48,6 +48,9 @@ class FakeAdb:
         self.monkeypatch.setenv(
             "OMD_FAKE_ADB_DEVICES", "".join(f"{s}\\tdevice\\n" for s in serials)
         )
+
+    def crash_obsidian(self):
+        self.log.with_name(f"{self.log.name}.crashed").touch()
 
     def serve(self, port):
         self.monkeypatch.setenv("OMD_FAKE_CDP_PORT", str(port))

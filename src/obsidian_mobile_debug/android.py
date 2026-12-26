@@ -612,6 +612,7 @@ class AndroidDevice:
         self.requested_port = port
         self.vault_root = vault_root
         self.port: int | None = None
+        self.pid: int | None = None
 
     def run_adb(
         self, args: list[str], *, check: bool = True
@@ -630,6 +631,13 @@ class AndroidDevice:
     def adb_out(self, args: list[str], *, check: bool = True) -> str:
         return self.run_adb(args, check=check).stdout.strip()
 
+    def _app_pids(self) -> list[str]:
+        pidof = self.run_adb(["shell", "pidof", shlex.quote(self.bundle)], check=False)
+        # Without a match pidof only exits 1; a message comes from adb itself.
+        if pidof.returncode and pidof.stderr.strip():
+            raise OmdError(f"adb lost {self.serial}: {pidof.stderr.strip()}")
+        return pidof.stdout.split()
+
     def discover_socket(self) -> tuple[str, int]:
         """Find the app WebView's devtools unix socket and its pid.
 
@@ -637,7 +645,7 @@ class AndroidDevice:
         fall back to constructing the name from ``pidof`` when the socket table is
         unreadable (some devices restrict it).
         """
-        pids = self.adb_out(["shell", "pidof", shlex.quote(self.bundle)]).split()
+        pids = self._app_pids()
         if not pids:
             raise DeviceError(
                 f"{self.bundle} is not running on {self.serial}. Launch Obsidian, then retry.\n"
@@ -671,17 +679,24 @@ class AndroidDevice:
             raise DeviceError(
                 f"adb did not report the forwarded CDP port: {output!r}"
             ) from exc
-        self.port = port
+        self.port, self.pid = port, pid
         try:
             yield {"serial": self.serial, "pid": pid, "cdpPort": port}
         finally:
-            self.port = None
+            self.port = self.pid = None
             self.run_adb(forward_remove_command(port), check=False)
 
     @contextlib.asynccontextmanager
     async def page(self, *, console: bool = False):
         # Each CDP call carries its own Runtime events, so `console` needs no setup.
         assert self.port is not None, "AndroidDevice.page() needs an active connect()"
+        # The forward leads to this process only, so once it is gone no wait helps.
+        if str(self.pid) not in self._app_pids():
+            raise OmdError(
+                f"Obsidian stopped running on {self.serial}. "
+                "If a plugin crashed it, this shows why:\n"
+                f"  adb -s {self.serial} logcat -d -b crash"
+            )
         yield AndroidPage(self.port)
 
     def vault_identity(self, name: str | None, path: str | None) -> dict[str, Any]:

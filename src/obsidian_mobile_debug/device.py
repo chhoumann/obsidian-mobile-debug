@@ -23,7 +23,7 @@ from typing import Any, Protocol
 from websockets.exceptions import WebSocketException
 
 from . import provision as prov
-from .errors import DeviceError, OmdError
+from .errors import DeviceError, NoPageError, OmdError
 from .timeouts import Deadline
 
 RECONNECT_POLL_SECONDS = 2.0
@@ -257,8 +257,10 @@ async def in_vault(
     ``expected`` is a vault name, None for "no vault open", or ANY_VAULT for
     whatever Obsidian settles on. A vault switch is a page reload: the page
     dies and a new one appears seconds later, so pages are reopened and
-    transport errors retried until the expected vault reports open. Errors
-    raised by ``body`` itself propagate - only pre-match failures are retried.
+    transport errors retried until the expected vault reports open. Without a
+    switch to wait out (ANY_VAULT), an app that shows no page is closed, which
+    only the user can change. Errors raised by ``body`` itself propagate - only
+    pre-match failures are retried.
     The caller must hold ``device.connect()``.
     """
     deadline = Deadline()
@@ -278,7 +280,7 @@ async def in_vault(
                 else:
                     last_attempt = f"open vault is {identity['vaultName']!r}"
         except TRANSIENT_ERRORS as exc:
-            if matched:
+            if matched or (expected is ANY_VAULT and isinstance(exc, NoPageError)):
                 raise
             last_attempt = str(exc) or type(exc).__name__
         if deadline.expired():

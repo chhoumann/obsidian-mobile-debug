@@ -49,7 +49,7 @@ from .device import (
     resolve_plugin_files,
     utc_now_iso,
 )
-from .errors import DeviceError, OmdError
+from .errors import DeviceError, NoPageError, OmdError
 from .paths import user_path
 from .provision import validate_segment
 from .timeouts import timeout_seconds
@@ -322,7 +322,7 @@ async def open_session(inspector: Any, bundle: str) -> tuple[Any, Any]:
     pages = await inspector.pages(bundle)
     matching = [page for page in pages if app_matches_bundle(page.application, bundle)]
     if not matching:
-        raise DeviceError(
+        raise NoPageError(
             f"No inspectable page for bundle {bundle!r}. Unlock the phone, open the app, and "
             "enable Settings > Apps > Safari > Advanced > Web Inspector.\n"
             f"Pages seen: {[str(page) for page in pages]}"

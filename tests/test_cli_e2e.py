@@ -58,6 +58,37 @@ def test_android_reload_of_a_missing_plugin_exits_nonzero(
     assert json.loads(capsys.readouterr().out)["ok"] is False
 
 
+def test_android_stops_waiting_for_a_vault_that_crashed_obsidian(
+    monkeypatch, tmp_path, capsys
+):
+    adb = FakeAdb(tmp_path, monkeypatch)
+    phone = FakePhone("/storage/emulated/0/Documents/notes", set())
+
+    def evaluate(expr):
+        if phone.vault_name == SCRATCH:
+            raise ConnectionError("Obsidian is gone")
+        value = phone.ev(expr)
+        if phone.vault_name == SCRATCH:
+            adb.crash_obsidian()
+        return value
+
+    argv = ["android", "provision", "--vault", SCRATCH, "--open", "--timeout", "1"]
+    with cdp_server(evaluate) as port:
+        adb.serve(port)
+        assert main(argv) == 1
+    assert "Obsidian stopped running" in capsys.readouterr().err, (
+        "omd kept waiting for an Obsidian that had crashed"
+    )
+
+
+def test_android_says_to_launch_obsidian_when_it_is_not_running(
+    monkeypatch, tmp_path, capsys
+):
+    FakeAdb(tmp_path, monkeypatch).crash_obsidian()
+    assert main(["android", "diagnose"]) == 1
+    assert "Launch Obsidian, then retry" in capsys.readouterr().err
+
+
 def test_android_forwards_an_ephemeral_port_and_removes_it(
     monkeypatch, tmp_path, capsys
 ):

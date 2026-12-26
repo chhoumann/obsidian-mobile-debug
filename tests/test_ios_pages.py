@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fake_phone import SCRATCH, FakeIOS, FakePhone
 
-from obsidian_mobile_debug import ios
+from obsidian_mobile_debug import device, ios
 from obsidian_mobile_debug.cli import main
 
 APP_URL = "capacitor://localhost"
@@ -218,6 +218,42 @@ def test_no_obsidian_page_lists_every_page_and_why_it_was_refused(inspect, capsy
     assert "URL:about:blank#sidebar-left> | closed" in message
     assert "could not be read: KeyError('preview')" in message
     assert "omd ios pages" in message
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["diagnose"],
+        ["reload", "--plugin", "quickadd"],
+        ["provision", "--vault", SCRATCH, "--open"],
+    ],
+    ids=lambda command: command[0],
+)
+def test_a_closed_obsidian_is_reported_rather_than_waited_for(command, inspect, capsys):
+    inspect()
+    assert main(["ios", *command, "--timeout", "1"]) == 1
+    message = capsys.readouterr().err
+    assert message.startswith("No inspectable page for bundle 'md.obsidian'."), (
+        "omd kept waiting for an Obsidian that is not open"
+    )
+    assert "open the app" in message
+
+
+def test_an_obsidian_that_is_reloading_is_waited_for(inspect, capsys, monkeypatch):
+    monkeypatch.setattr(device, "RECONNECT_POLL_SECONDS", 0)
+    phone = FakePhone("documents/notes", {"/Documents/notes"})
+    inspectors = inspect(obsidian(phone=phone), phone=phone)
+    listing = Inspector.pages
+
+    async def pages(self, bundle):
+        # The first look after the vault switch lands before the page is back.
+        return [] if len(inspectors) == 2 else await listing(self, bundle)
+
+    monkeypatch.setattr(Inspector, "pages", pages)
+    argv = ["ios", "provision", "--vault", SCRATCH, "--open", "--timeout", "1"]
+    assert main(argv) == 0
+    assert json.loads(capsys.readouterr().out)["opened"]
+    assert len(inspectors) == 3
 
 
 def test_two_obsidian_pages_are_refused_rather_than_guessed(inspect, capsys):
