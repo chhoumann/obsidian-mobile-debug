@@ -7,6 +7,7 @@ usbmux cannot be scripted from outside the process.
 """
 
 import json
+import threading
 import time
 
 import pytest
@@ -208,6 +209,14 @@ def test_javascript_that_takes_long_is_waited_for_out_loud(
     assert notice == (
         "Still waiting for the JavaScript to finish. Press Ctrl+C to stop."
     )
+
+
+def test_a_wait_leaves_no_thread_behind():
+    before = threading.active_count()
+    for _ in range(200):
+        with timeouts.waiting("nothing"):
+            pass
+        assert threading.active_count() == before
 
 
 def test_ordinary_commands_stay_quiet(monkeypatch, tmp_path, capsys):

@@ -52,6 +52,8 @@ def waiting(what: str | Callable[[], str], fix: str = "") -> Generator[None]:
         yield
     finally:
         timer.cancel()
+        # terminal.Command forks, which is only safe without other threads.
+        timer.join()
         _waiting.reset(token)
 
 
