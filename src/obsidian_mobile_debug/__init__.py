@@ -11,4 +11,4 @@ Transports (pymobiledevice3, adb, websockets) are imported lazily so ``--help``
 and argument parsing work without a device connected.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
