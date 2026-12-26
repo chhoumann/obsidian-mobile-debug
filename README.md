@@ -310,7 +310,7 @@ Run each as `omd ios <command>` or `omd android <command>`, and add `--help` to 
 | `screenshot <file>` | Android | Save the screen as a PNG while it shows only Obsidian. |
 | `setup` | Android | Create an emulator with Obsidian that keeps running. |
 
-Device operations and evaluations wait without a default deadline. Pass `--timeout SECONDS` to limit each operation or wait, or press Ctrl+C to cancel. A wait of more than 10 seconds says on stderr what it is for. For `verify`, `--probe-timeout SECONDS` overrides that limit for each probe.
+Device operations and evaluations wait without a default deadline. Pass `--timeout SECONDS` to limit each operation or wait, or press Ctrl+C to cancel. A wait of more than 15 seconds says on stderr what it is for. For `verify`, `--probe-timeout SECONDS` overrides that limit for each probe.
 
 With several devices attached, pass `--device` or set `OMD_DEVICE` to an iPhone UDID or adb serial. Android also reads `ANDROID_SERIAL`. If you name none, `omd` lists them and stops.
 

@@ -14,8 +14,9 @@ operation_timeout: ContextVar[float | None] = ContextVar(
 json_output: ContextVar[bool] = ContextVar("json_output", default=False)
 
 # Only decides when to say something, never when to stop. Ordinary waits are over by
-# then: the slowest vault switch measured on an emulator took 5s.
-NOTICE_SECONDS = 10.0
+# then: an iPhone 17 Pro Max took about 10.3s to accept nearly every new connection,
+# and the slowest vault switch on an Android emulator took 5s.
+NOTICE_SECONDS = 15.0
 _waiting: ContextVar[bool] = ContextVar("waiting", default=False)
 
 

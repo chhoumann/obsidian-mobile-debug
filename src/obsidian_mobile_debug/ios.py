@@ -70,10 +70,10 @@ DEVICE_HINT = (
     "Unlock the phone, trust this computer, and confirm it is connected over USB."
 )
 OPEN_APP_HINT = "Unlock the phone and open the app."
-# pymobiledevice3 documents the ten seconds, counted from the previous session.
+# Counted from the previous session, as pymobiledevice3 documents and an iPhone showed.
 CONNECT_HINT = (
     "An iPhone can take about 10 seconds to accept a new connection. "
-    "If it takes much longer, unlock the phone and open the app."
+    "This is taking longer: unlock the phone and open the app."
 )
 
 T = TypeVar("T")
