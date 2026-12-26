@@ -1,6 +1,8 @@
 """Provisioning pure logic: skeleton content, guards, idempotency planning."""
 
 import json
+import shutil
+import subprocess
 
 import pytest
 from fake_phone import FakePhone, fake_device, outcome
@@ -338,11 +340,38 @@ def test_trust_vault_js_targets_exact_path():
     )
 
 
-def test_forget_vault_js_deregisters_and_drops_trust():
-    code = prov.forget_vault_js("documents/x-scratch")
-    assert '"documents/x-scratch"' in code
-    assert "filter" in code
-    assert 'removeItem("enable-plugin-" + p)' in code
+@pytest.mark.skipif(not shutil.which("node"), reason="runs the page JavaScript in Node")
+def test_forget_vault_js_removes_only_that_vault():
+    scratch, other = "documents/x-omd-scratch", "documents/x-omd-scratch-2"
+    before = {
+        "mobile-external-vaults": json.dumps([scratch, other]),
+        "mobile-recent-vaults": json.dumps([other, scratch, "documents/notes"]),
+        f"enable-plugin-{scratch}": "true",
+        f"enable-plugin-{other}": "true",
+        f"{scratch}-last-startup": "{}",
+        f"{other}-last-startup": "{}",
+    }
+    script = f"""
+        const store = new Map(Object.entries({json.dumps(before)}));
+        globalThis.localStorage = {{
+            getItem: (key) => store.get(key) ?? null,
+            setItem: (key, value) => store.set(key, value),
+            removeItem: (key) => store.delete(key),
+        }};
+        {prov.forget_vault_js(scratch)};
+        console.log(JSON.stringify(Object.fromEntries(store)));
+    """
+    after = json.loads(subprocess.check_output(["node", "-e", script], text=True))
+    assert json.loads(after["mobile-recent-vaults"]) == [other, "documents/notes"], (
+        "Obsidian's recent vaults still list the deleted scratch vault"
+    )
+    assert json.loads(after["mobile-external-vaults"]) == [other]
+    assert f"enable-plugin-{scratch}" not in after
+    assert after[f"enable-plugin-{other}"] == "true"
+    assert f"{scratch}-last-startup" not in after, (
+        "the deleted scratch vault's startup record was left behind"
+    )
+    assert after[f"{other}-last-startup"] == "{}"
 
 
 def test_afc_vault_corresponds_requires_documents_parent():

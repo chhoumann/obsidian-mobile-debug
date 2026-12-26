@@ -267,6 +267,10 @@ def test_verify_cleanup_restores_then_deletes_scratch(platform, build, capsys):
     assert outcome(verify.run_verify(fake_device(platform, phone), args)) == 0
     assert phone.selected == notes(platform)
     assert phone.dirs == {notes_dir(platform)}
+    assert phone.menu == {notes_dir(platform)}, (
+        "Obsidian's vault menu still lists the deleted scratch vault"
+    )
+    assert not phone.starting, "verify returned while Obsidian was still reloading"
     summary = json.loads(capsys.readouterr().out)
     assert summary["assertions"] == {"passed": True, "failures": []}
     assert summary["runtime"]["plugin"]["instantiated"]

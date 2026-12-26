@@ -6,10 +6,18 @@ import shutil
 import subprocess
 
 import pytest
-from fake_phone import SCRATCH, FakeAndroid, FakePage, FakePhone
+from fake_phone import (
+    SCRATCH,
+    FakeAndroid,
+    FakePage,
+    FakePhone,
+    assert_runs_on_both_platforms,
+)
 
-from obsidian_mobile_debug import android, device
+from obsidian_mobile_debug import android, device, ios
+from obsidian_mobile_debug import provision as prov
 from obsidian_mobile_debug.errors import DeviceError, OmdError
+from obsidian_mobile_debug.probes import load_probe
 from obsidian_mobile_debug.timeouts import Deadline
 
 
@@ -125,4 +133,53 @@ def test_a_vault_is_settled_only_once_its_workspace_and_plugins_loaded(page, set
     ).stdout
     assert json.loads(output)["settled"] is settled, (
         "omd would act on a vault whose workspace is still loading"
+    )
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="runs the page JavaScript in Node")
+@pytest.mark.parametrize(
+    "expr",
+    [
+        prov.RELOAD_JS,
+        prov.CLOSE_VAULT_JS,
+        prov.open_vault_js("documents/scratch"),
+        prov.open_vault_js("documents/scratch", trust_plugins=True),
+        prov.forget_vault_js("documents/scratch"),
+        device.VAULT_STATE_JS,
+        ios.ERROR_HOOK_JS,
+        load_probe("core_smoke"),
+    ],
+    ids=["reload", "close", "open", "trust", "forget", "state", "hook", "core_smoke"],
+)
+def test_omd_sends_javascript_both_platforms_can_run(expr):
+    assert_runs_on_both_platforms(expr)
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="runs the page JavaScript in Node")
+def test_the_check_rejects_what_either_platform_cannot_run():
+    with pytest.raises(AssertionError, match="'ios'"):
+        assert_runs_on_both_platforms("1; 2")
+    with pytest.raises(AssertionError, match="'android'"):
+        assert_runs_on_both_platforms("await 1")
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="runs the page JavaScript in Node")
+@pytest.mark.parametrize(
+    "reload_js",
+    [prov.RELOAD_JS, prov.CLOSE_VAULT_JS, prov.open_vault_js("documents/scratch")],
+    ids=["reload", "close", "open"],
+)
+def test_a_page_about_to_reload_is_not_settled(reload_js):
+    script = f"""
+        globalThis.window = {{app: {{workspace: {{layoutReady: true}}}}}};
+        globalThis.localStorage = {{
+            getItem: () => null, setItem: () => {{}}, removeItem: () => {{}},
+        }};
+        globalThis.setTimeout = () => {{}};
+        {reload_js};
+        console.log(JSON.stringify({device.VAULT_STATE_JS}));
+    """
+    output = subprocess.check_output(["node", "-e", script], text=True)
+    assert json.loads(output)["settled"] is False, (
+        "omd would take the page it is reloading for the reloaded one"
     )

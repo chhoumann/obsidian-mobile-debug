@@ -223,20 +223,29 @@ def vault_skeleton(plugin_id: str | None, data_seed: bytes | None) -> list[Vault
 
 # Mobile Obsidian records the open vault as an absolute path in these localStorage
 # keys (discovered by reading app.openVaultChooser on-device): the selected vault
-# and the registry of known external vaults. Switching vaults = register the path,
+# and the registry of known external vaults. Obsidian itself adds every vault it
+# opens to the recent vaults (seen in 1.16.2). Switching = register the path,
 # select it, and reload. app.openVaultChooser itself only clears the selection to
 # show the chooser UI; there is no by-name "open this vault" API, so this is the
 # scriptable path. Shared by both platforms (same Capacitor mobile bundle).
 SELECTED_VAULT_KEY = "mobile-selected-vault"
 EXTERNAL_VAULTS_KEY = "mobile-external-vaults"
+RECENT_VAULTS_KEY = "mobile-recent-vaults"
 
 CURRENT_SELECTED_VAULT_JS = f"localStorage.getItem({json.dumps(SELECTED_VAULT_KEY)})"
 
-RELOAD_JS = "setTimeout(() => location.reload(), 300); null"
+# The mark goes with the page, so a wait can tell the page it reloads from the next one.
+RELOAD_JS = (
+    "(() => {"
+    "window.omdReloading = true;"
+    "setTimeout(() => location.reload(), 300);"
+    "return null;"
+    "})()"
+)
 
 # Return to the no-vault state (onboarding / vault chooser), as app.openVaultChooser does.
 CLOSE_VAULT_JS = (
-    f"localStorage.removeItem({json.dumps(SELECTED_VAULT_KEY)}); {RELOAD_JS}"
+    f"(localStorage.removeItem({json.dumps(SELECTED_VAULT_KEY)}), {RELOAD_JS})"
 )
 
 # Per-vault community-plugins trust flag ("Restricted Mode" off), keyed by the
@@ -247,26 +256,30 @@ CLOSE_VAULT_JS = (
 # localStorage after pressing Trust on-device.)
 TRUST_KEY_PREFIX = "enable-plugin-"
 
+# Obsidian's record of a vault's last startup, keyed by the vault's recorded path.
+LAST_STARTUP_KEY_SUFFIX = "-last-startup"
+
 
 def trust_vault_js(vault_path: str) -> str:
     return f'localStorage.setItem({json.dumps(TRUST_KEY_PREFIX + vault_path)}, "true")'
 
 
 def forget_vault_js(vault_path: str) -> str:
-    """JS that deregisters a (removed) vault and drops its trust flag.
-
-    Without this, a deleted scratch vault keeps a dead entry in the vault
-    switcher (the external-vaults registry) and a stale trust key.
-    """
+    """JS that drops a (removed) vault from Obsidian's vault lists, and its own keys."""
     path = json.dumps(vault_path)
     return (
         "(() => {"
         f"const p = {path};"
-        f"const reg = JSON.parse(localStorage.getItem({json.dumps(EXTERNAL_VAULTS_KEY)}) || '[]')"
-        ".filter((entry) => entry !== p);"
-        f"localStorage.setItem({json.dumps(EXTERNAL_VAULTS_KEY)}, JSON.stringify(reg));"
+        "const drop = (key) => {"
+        "const kept = JSON.parse(localStorage.getItem(key) || '[]').filter((entry) => entry !== p);"
+        "localStorage.setItem(key, JSON.stringify(kept));"
+        "return kept;"
+        "};"
+        f"const registered = drop({json.dumps(EXTERNAL_VAULTS_KEY)});"
+        f"const recent = drop({json.dumps(RECENT_VAULTS_KEY)});"
         f"localStorage.removeItem({json.dumps(TRUST_KEY_PREFIX)} + p);"
-        "return { forgot: p, registered: reg };"
+        f"localStorage.removeItem(p + {json.dumps(LAST_STARTUP_KEY_SUFFIX)});"
+        "return { forgot: p, registered, recent };"
         "})()"
     )
 
@@ -288,7 +301,7 @@ def open_vault_js(vault_abs_path: str, trust_plugins: bool = False) -> str:
         f"localStorage.setItem({json.dumps(EXTERNAL_VAULTS_KEY)}, JSON.stringify(reg));"
         f"localStorage.setItem({json.dumps(SELECTED_VAULT_KEY)}, p);"
         f"{trust}"
-        "setTimeout(() => location.reload(), 300);"
+        f"{RELOAD_JS};"
         "return { opened: p, registered: reg };"
         "})()"
     )

@@ -364,14 +364,14 @@ async def restore_and_cleanup(
         result["undeleted"] = undeleted
         failures.append("scratch vault cleanup incomplete")
         return
-    # Deregister the removed vault (switcher entry + trust flag).
+    # Deregister the removed vault (vault lists + its own keys).
     scratch_open_path = (summary.get("open") or {}).get("opened")
     if scratch_open_path:
         async with device.page() as page:
             result["forgot"] = await page.eval(prov.forget_vault_js(scratch_open_path))
-            if current["vaultName"] is None:
-                # The vault chooser lists the vaults known at page load.
-                await page.eval(prov.RELOAD_JS)
+            # The vault menu and chooser list the vaults known at page load.
+            await page.eval(prov.RELOAD_JS)
+        await in_vault(device, _identity, expected=current["vaultName"])
 
 
 async def _identity(_page: Page, identity: dict[str, Any]) -> dict[str, Any]:
