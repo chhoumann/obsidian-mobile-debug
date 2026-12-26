@@ -193,6 +193,9 @@ class FakePage:
     def __init__(self, phone):
         self.phone = phone
 
+    def describe(self):
+        return {}
+
     async def eval(self, expr, *, eval_timeout=120.0, await_promise=True):
         return self.phone.ev(expr)
 

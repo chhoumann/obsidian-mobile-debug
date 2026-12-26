@@ -508,6 +508,9 @@ class IOSPage:
         self.target = target
         self.events: list[dict[str, Any]] = []
 
+    def describe(self) -> dict[str, Any]:
+        return {"inspectorTarget": str(self.target)}
+
     async def eval(
         self,
         expr: str,
@@ -824,7 +827,7 @@ async def cmd_command(device: IOSDevice, args: argparse.Namespace) -> int:
 async def cmd_diagnose(device: IOSDevice, args: argparse.Namespace) -> int:
     async def diagnose(page: Any, identity: dict[str, Any]) -> dict[str, Any]:
         return {
-            "inspectorTarget": str(page.target),
+            **page.describe(),
             "vaultIdentity": identity,
             "runtime": await read_runtime_state(page, args.plugin),
         }

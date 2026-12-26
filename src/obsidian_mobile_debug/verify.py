@@ -147,8 +147,9 @@ async def run_verify(
             try:
                 # 1. diagnose + derive the scratch vault's openable path up front,
                 # so an iCloud/external original vault fails BEFORE any mutation.
-                original, runtime = await in_vault(device, _diagnose(args.plugin))
-                summary["diagnose"] = {"originalVault": original, "runtime": runtime}
+                diagnosis = await in_vault(device, _diagnose(args.plugin))
+                summary["diagnose"] = diagnosis
+                original = diagnosis["originalVault"]
                 capture("start")
                 if args.cleanup and device.vault_may_be_open(original, vault_name):
                     raise OmdError(
@@ -226,7 +227,11 @@ async def run_verify(
 
 def _diagnose(plugin: str):
     async def body(page: Page, identity: dict[str, Any]):
-        return identity, await read_runtime_state(page, plugin)
+        return {
+            **page.describe(),
+            "originalVault": identity,
+            "runtime": await read_runtime_state(page, plugin),
+        }
 
     return body
 

@@ -187,6 +187,8 @@ def test_every_command_reaches_the_page_that_runs_obsidian(
     assert main([*verify, "--cleanup", "--timeout", "1"]) == 0
     report = json.loads(capsys.readouterr().out)
     assert report["runtime"]["vaultName"] == SCRATCH
+    # Released in v0.3.0.
+    assert report["diagnose"].get("inspectorTarget") == f"<App(1) URL:{APP_URL}>"
     assert report["restore"]["ok"] and report["cleanup"]["ok"]
 
 
