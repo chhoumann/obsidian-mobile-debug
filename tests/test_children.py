@@ -1,5 +1,6 @@
 """``children.run`` behaves like ``subprocess.run`` while omd listens for signals."""
 
+import contextlib
 import signal
 import subprocess
 import sys
@@ -61,3 +62,19 @@ def test_a_signal_ends_a_command_that_would_run_on():
         children.run(python(code))
     assert excinfo.value.code == 128 + signal.SIGTERM
     assert time.monotonic() - started < 10
+
+
+def test_a_signal_is_not_forgotten_when_the_command_it_hits_fails():
+    code = f"import os; os.kill(os.getppid(), {signal.SIGTERM}); os._exit(1)"
+    carried_on = False
+    with (
+        pytest.raises(SystemExit) as excinfo,
+        stop_signals() as signals,
+        signals.armed(),
+    ):
+        with contextlib.suppress(subprocess.CalledProcessError):
+            children.run(python(code), check=True)
+        time.sleep(1)
+        carried_on = True
+    assert excinfo.value.code == 128 + signal.SIGTERM
+    assert not carried_on, "omd forgot the signal"

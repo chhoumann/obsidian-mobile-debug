@@ -218,12 +218,23 @@ def test_a_device_adb_lost_during_a_slow_boot_is_announced_again(
 
 
 def test_a_signal_never_interrupts_starting_or_stopping():
-    signals = android_emulator.Signals()
-    signals.receive(signal.SIGTERM, None)  # not armed: recorded, not raised
-    with pytest.raises(SystemExit) as excinfo, signals.armed():
-        pytest.fail("work continued after a stop signal")
+    reached = []
+    with (
+        pytest.raises(SystemExit) as excinfo,
+        android_emulator.stop_signals() as signals,
+    ):
+        signal.raise_signal(signal.SIGTERM)  # not armed: recorded, not raised
+        time.sleep(0.2)
+        reached.append("the end of what was starting")
+        try:
+            with signals.armed():
+                reached.append("more work")
+        finally:
+            signal.raise_signal(signal.SIGTERM)  # a second Ctrl-C during teardown
+            time.sleep(0.2)
+            reached.append("the end of the teardown")
     assert excinfo.value.code == 128 + signal.SIGTERM
-    signals.receive(signal.SIGTERM, None)  # a second Ctrl-C during teardown
+    assert reached == ["the end of what was starting", "the end of the teardown"]
 
 
 def test_ignored_signals_stay_ignored(monkeypatch):
@@ -558,6 +569,8 @@ time.sleep(60)
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
 def test_a_signal_python_loses_in_a_finalizer_still_stops_omd(sdk):
+    carried_on = False
+
     class Finalized:
         def __del__(self):
             signal.raise_signal(signal.SIGTERM)
@@ -570,7 +583,8 @@ def test_a_signal_python_loses_in_a_finalizer_still_stops_omd(sdk):
         finalized = Finalized()
         del finalized
         time.sleep(1)
-        pytest.fail("omd carried on: Python threw its SystemExit away")
+        carried_on = True
+    assert not carried_on, "omd carried on: Python threw its SystemExit away"
     assert excinfo.value.code == 128 + signal.SIGTERM
 
 

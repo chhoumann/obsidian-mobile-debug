@@ -51,9 +51,8 @@ class Signals:
     def receive(self, signum: int, frame: FrameType | None) -> None:
         if self._pending is None:
             self._pending = signum
-        if self._armed:
-            signal.setitimer(signal.ITIMER_REAL, RETRY_SECONDS, RETRY_SECONDS)
-            self._retry(signal.SIGALRM, frame)
+        signal.setitimer(signal.ITIMER_REAL, RETRY_SECONDS, RETRY_SECONDS)
+        self._retry(signal.SIGALRM, frame)
 
     def _retry(self, _signum: int, frame: FrameType | None) -> None:
         # Once omd is on its way out, another exception would only cut that short.
