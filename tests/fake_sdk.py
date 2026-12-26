@@ -49,12 +49,15 @@ else:
     if (state / "emulator-dies").exists():
         sys.exit("qemu: could not allocate guest memory")
     port = int(args[args.index("-port") + 1])
+    if (state / "emulator-ignores-sigterm").exists():
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     # A helper that outlives the emulator unless its whole group is stopped.
     helper = subprocess.Popen(["sleep", "300"])
     with open(state / "pids", "a") as log:
         print(helper.pid, file=log)
     listen(port, port + 1)
-    signal.pause()
+    while True:
+        signal.pause()
 """
 
 ADB = """

@@ -20,7 +20,6 @@ import contextlib
 import os
 import select
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -51,6 +50,7 @@ from .cli import DEFAULT_BUNDLE
 from .device import current_vault
 from .errors import OmdError
 from .paths import user_path
+from .stopping import Signals, stop_signals
 from .terminal import Command, end_session
 
 Popen = subprocess.Popen[bytes]
@@ -63,11 +63,15 @@ CONSOLE_PORTS = range(5586, 5683, 2)
 # times more runnable processes than cores.
 BOOT_TIMEOUT = 600.0
 BOOT_POLL_SECONDS = 2.0
-# The emulator exits within seconds of SIGTERM; its disk is about to be deleted,
-# so killing it after that loses nothing.
+# For a process or a port that should answer at once.
 STOP_TIMEOUT = 30.0
-# What `docker stop` gives a process to finish after SIGTERM.
-COMMAND_TIMEOUT = 10.0
+# `docker stop` and others give omd 10s before they kill it, which would orphan the
+# emulator. So the user's command and then the emulator have to be gone well before
+# that, even when both ignore SIGTERM.
+COMMAND_TIMEOUT = 4.0
+# It exits about 2s after SIGTERM, but ignores it early in its boot. Its disk is about
+# to be deleted, so killing it loses nothing.
+EMULATOR_STOP_TIMEOUT = 4.0
 
 
 class Progress:
@@ -84,62 +88,6 @@ class Progress:
         # Writing fails once the terminal is closed; the teardown must go on.
         with contextlib.suppress(OSError):
             print(f"[{elapsed:5.1f}s] {message}", file=sys.stderr, flush=True)
-
-
-class Signals:
-    """Turns stop signals into SystemExit, but only while ``armed``.
-
-    Starting and stopping processes happens unarmed: a signal then waits, so it
-    can never land between creating a process and recording it, or cut a
-    teardown short.
-    """
-
-    def __init__(self) -> None:
-        self._armed = False
-        self._pending: int | None = None
-
-    def receive(self, signum: int, _frame: Any) -> None:
-        self._pending = signum
-        self.exit_if_pending(self._armed)
-
-    def exit_if_pending(self, allowed: bool = True) -> None:
-        if allowed and self._pending is not None:
-            self._armed = False
-            raise SystemExit(128 + self._pending)
-
-    @contextlib.contextmanager
-    def paused(self) -> Generator[None]:
-        """Inside ``armed``: make a signal wait until the block is done."""
-        self._armed = False
-        yield
-        self._armed = True
-        self.exit_if_pending()
-
-    @contextlib.contextmanager
-    def armed(self) -> Generator[None]:
-        self._armed = True
-        try:
-            self.exit_if_pending()
-            yield
-        finally:
-            self._armed = False
-
-
-@contextlib.contextmanager
-def stop_signals() -> Generator[Signals]:
-    signals = Signals()
-    previous = {}
-    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        # Under nohup, or in a script's background job, the signal is ignored
-        # on purpose.
-        if signal.getsignal(signum) is not signal.SIG_IGN:
-            previous[signum] = signal.signal(signum, signals.receive)
-    try:
-        yield signals
-    finally:
-        for signum, handler in previous.items():
-            signal.signal(signum, handler)
-    signals.exit_if_pending()
 
 
 def _free_port() -> int:
@@ -382,9 +330,12 @@ class Throwaway:
         """Stop everything, delete the workspace, and report what is left."""
         self._end_command()
         # Only processes omd started, never whatever holds a port by now.
-        for process in (self.emulator, self.server):
+        for process, timeout in (
+            (self.emulator, EMULATOR_STOP_TIMEOUT),
+            (self.server, STOP_TIMEOUT),
+        ):
             if process:
-                end_session(process, STOP_TIMEOUT)
+                end_session(process, timeout)
         # A process releases its port, and the emulator's crash reporter its
         # files, moments after it is told to stop.
         deadline = time.monotonic() + STOP_TIMEOUT
@@ -444,14 +395,15 @@ def throwaway_emulator(
     looked up before anything boots.
     """
     state_dir = default_state_dir()
-    progress("Checking the Android SDK")
-    tools, apksigner = ready_sdk(sdk)
-    if command and not shutil.which(command, path=session_path(tools)):
-        raise OmdError(f"Command not found: {command}")
-    progress("Verifying the Obsidian APK")
-    apk_path, report["apk"] = obtain_apk(
-        user_path(apk).absolute() if apk else None, state_dir, apksigner
-    )
+    with stop_signals() as signals, signals.armed():
+        progress("Checking the Android SDK")
+        tools, apksigner = ready_sdk(sdk)
+        if command and not shutil.which(command, path=session_path(tools)):
+            raise OmdError(f"Command not found: {command}")
+        progress("Verifying the Obsidian APK")
+        apk_path, report["apk"] = obtain_apk(
+            user_path(apk).absolute() if apk else None, state_dir, apksigner
+        )
     with (
         stop_signals() as signals,
         reserve_workspace(state_dir / "throwaway") as (console_port, workspace),

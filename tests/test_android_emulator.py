@@ -10,18 +10,20 @@ import random
 import re
 import select
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import termios
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from fake_cdp import cdp_server
 from fake_phone import FakePhone
-from fake_sdk import FakeSdk, alive
+from fake_sdk import FakeSdk, alive, write_tool
 
 from obsidian_mobile_debug import android_emulator, android_sdk, device
 from obsidian_mobile_debug.cli import main
@@ -134,6 +136,18 @@ def test_a_stop_signal_while_booting_erases_the_emulator(sdk, tmp_path):
     assert_nothing_left(sdk, tmp_path)
 
 
+def test_a_stop_is_done_before_a_job_runner_loses_patience(sdk, obsidian, tmp_path):
+    # The real emulator ignores SIGTERM during the first seconds of its boot.
+    (sdk.state / "emulator-ignores-sigterm").touch()
+    stopped = tmp_path / "stopped"
+    script = f"trap '' TERM; kill -TERM $PPID; touch {stopped}; sleep 300; sleep 300"
+    with pytest.raises(SystemExit):
+        run_in_emulator(sdk, "sh", "-c", script)
+    took = time.time() - stopped.stat().st_mtime
+    assert took < 10, f"omd took {took:.1f}s, and a runner may kill it after 10"
+    assert_nothing_left(sdk, tmp_path)
+
+
 def test_an_emulator_that_dies_while_booting_shows_its_log(sdk, tmp_path, capsys):
     (sdk.state / "emulator-dies").touch()
     assert run_in_emulator(sdk, "true") == 1
@@ -207,12 +221,23 @@ def test_a_device_adb_lost_during_a_slow_boot_is_announced_again(
 
 
 def test_a_signal_never_interrupts_starting_or_stopping():
-    signals = android_emulator.Signals()
-    signals.receive(signal.SIGTERM, None)  # not armed: recorded, not raised
-    with pytest.raises(SystemExit) as excinfo, signals.armed():
-        pytest.fail("work continued after a stop signal")
+    reached = []
+    with (
+        pytest.raises(SystemExit) as excinfo,
+        android_emulator.stop_signals() as signals,
+    ):
+        signal.raise_signal(signal.SIGTERM)  # not armed: recorded, not raised
+        time.sleep(0.2)
+        reached.append("the end of what was starting")
+        try:
+            with signals.armed():
+                reached.append("more work")
+        finally:
+            signal.raise_signal(signal.SIGTERM)  # a second Ctrl-C during teardown
+            time.sleep(0.2)
+            reached.append("the end of the teardown")
     assert excinfo.value.code == 128 + signal.SIGTERM
-    signals.receive(signal.SIGTERM, None)  # a second Ctrl-C during teardown
+    assert reached == ["the end of what was starting", "the end of the teardown"]
 
 
 def test_ignored_signals_stay_ignored(monkeypatch):
@@ -290,7 +315,7 @@ def test_background_processes_end_with_the_command(sdk, obsidian, tmp_path):
 class Terminal:
     """``omd android emulator`` in a real terminal, as someone would use it."""
 
-    def __init__(self, sdk, *command, size=(24, 80), through=None):
+    def __init__(self, sdk, *command, size=(24, 80), through=None, setup=""):
         self.primary, secondary = pty.openpty()
         termios.tcsetwinsize(secondary, size)
         code = (
@@ -298,6 +323,7 @@ class Terminal:
             "from obsidian_mobile_debug import android_emulator, android_sdk, cli; "
             f"android_sdk.KVM = pathlib.Path({str(android_sdk.KVM)!r}); "
             f"android_emulator.CONSOLE_PORTS = {android_emulator.CONSOLE_PORTS!r}; "
+            f"exec({setup!r}); "
             "sys.exit(cli.main(sys.argv[1:]))"
         )
         argv = [sys.executable, "-c", code, "android", "emulator", *sdk.flags]
@@ -434,10 +460,211 @@ def test_a_command_gets_the_size_of_the_terminal_and_can_ask_questions(sdk, obsi
         assert terminal.settings() == before, "omd left the terminal in raw mode"
 
 
+def test_a_stop_restores_a_terminal_that_is_behind_with_the_output(sdk, obsidian):
+    # macOS lets a program wait here until its output has been read.
+    script = "echo ready; while :; do echo a line that nobody reads; done"
+    with Terminal(sdk, "--", "sh", "-c", script) as terminal:
+        before = terminal.settings()
+        terminal.expect("ready")
+        time.sleep(1)  # the terminal's buffer is full by now
+        terminal.process.terminate()
+        time.sleep(1)
+        assert terminal.wait() == 128 + signal.SIGTERM
+        assert terminal.settings() == before, "omd left the terminal in raw mode"
+
+
 def test_a_run_in_the_background_is_not_suspended(sdk, obsidian, tmp_path):
     script = tmp_path / "background.sh"
     with Terminal(sdk, "--", "sh", "-c", "exit 7", through=script) as terminal:
         terminal.expect("background exit 7")
+
+
+# Run inside omd: sends signals the moment ``subprocess`` has taken the lock that
+# Popen.poll() works under, while ``where`` is waiting for a process.
+SIGNAL_INSIDE_POLL = """
+import signal, sys
+
+def watch(frame, event, called):
+    if event != "c_return" or called.__name__ != "acquire":
+        return
+    if frame.f_globals["__name__"] != "subprocess":
+        return
+    while frame and frame.f_code.co_name != {where!r}:
+        frame = frame.f_back
+    if frame:
+        sys.setprofile(None)
+        for name in {names!r}:
+            signal.raise_signal(signal.Signals[name])
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+sys.setprofile(watch)
+"""
+# A test runner started in the background passes SIGINT on as ignored.
+INTERRUPTIBLE = (
+    "import signal; signal.signal(signal.SIGINT, signal.default_int_handler)"
+)
+
+
+def start_omd(sdk, *argv, setup="", **options):
+    """omd in a process of its own, against the fake SDK."""
+    code = (
+        "import pathlib, sys; "
+        "from obsidian_mobile_debug import android_emulator, android_sdk, cli; "
+        f"android_sdk.KVM = pathlib.Path({str(android_sdk.KVM)!r}); "
+        f"android_emulator.CONSOLE_PORTS = {android_emulator.CONSOLE_PORTS!r}; "
+        f"exec({setup!r}); "
+        "sys.exit(cli.main(sys.argv[1:]))"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", code, "android", *argv],
+        stdin=subprocess.DEVNULL,
+        **options,
+    )
+
+
+def stop_inside_poll(sdk, where, names, *argv):
+    """omd's exit code when ``names`` arrive inside Popen.poll(), called by ``where``."""
+    setup = SIGNAL_INSIDE_POLL.format(where=where, names=names)
+    omd = start_omd(sdk, *argv, setup=setup)
+    try:
+        return omd.wait(30)
+    except subprocess.TimeoutExpired:
+        pytest.fail("omd never stopped: the signal left a lock of Popen's taken")
+    finally:
+        omd.kill()
+
+
+@pytest.mark.parametrize("names", [("SIGTERM",), ("SIGINT",), ("SIGINT", "SIGTERM")])
+def test_a_signal_inside_poll_while_booting_stops_omd(sdk, tmp_path, names):
+    argv = ["emulator", *sdk.flags, "--", "true"]
+    code = stop_inside_poll(sdk, "_wait_for_boot", names, *argv)
+    assert code == 128 + signal.Signals[names[0]]
+    assert_nothing_left(sdk, tmp_path)
+
+
+@pytest.mark.parametrize("names", [("SIGTERM",), ("SIGINT",), ("SIGINT", "SIGTERM")])
+def test_a_signal_inside_poll_while_a_command_runs_stops_omd(
+    sdk, obsidian, tmp_path, names
+):
+    setup = SIGNAL_INSIDE_POLL.format(where="_relay", names=names)
+    pid_file = tmp_path / "descendant"
+    script = f"sleep 300 & echo $! > {pid_file}; wait"
+    with Terminal(sdk, "--", "sh", "-c", script, setup=setup) as terminal:
+        assert terminal.wait() == 128 + signal.Signals[names[0]]
+    if pid_file.exists() and (pid := pid_file.read_text().strip()):
+        assert not still_running(int(pid)), "the command's own child was orphaned"
+    assert_nothing_left(sdk, tmp_path)
+
+
+@pytest.mark.parametrize("names", [("SIGTERM",), ("SIGINT",)])
+def test_a_signal_inside_poll_while_adb_runs_under_a_time_limit_stops_omd(
+    sdk, obsidian, plugin, tmp_path, names
+):
+    argv = ["verify", "--ephemeral", "--timeout", "20", *sdk.flags, *plugin]
+    code = stop_inside_poll(sdk, "run_adb", names, *argv)
+    assert code == 128 + signal.Signals[names[0]]
+    assert_nothing_left(sdk, tmp_path)
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+@pytest.mark.parametrize("flags", [[], ["--json"]], ids=["text", "json"])
+def test_stopping_verify_prints_no_traceback(
+    sdk, obsidian, plugin, tmp_path, monkeypatch, name, flags
+):
+    probing, stopped = threading.Event(), threading.Event()
+
+    def evaluate(expr):
+        if "core_smoke" in expr:
+            probing.set()
+            stopped.wait(60)
+        return obsidian.ev(expr)
+
+    argv = ["verify", "--ephemeral", *sdk.flags, *plugin, *flags]
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+    with cdp_server(evaluate) as port:
+        monkeypatch.setenv("OMD_FAKE_CDP_PORT", str(port))
+        omd = start_omd(sdk, *argv, setup=INTERRUPTIBLE, **pipes)
+        try:
+            assert probing.wait(30), "the probe never ran"
+            omd.send_signal(signal.Signals[name])
+            output, errors = omd.communicate(timeout=30)
+        finally:
+            omd.kill()
+            stopped.set()
+    assert "Traceback" not in errors and "never retrieved" not in errors, errors
+    assert omd.returncode == 128 + signal.Signals[name]
+    report = json.loads(output)
+    assert report["error"] == "interrupted"
+    assert report["device"]["emulator"]["teardown"]["workspaceRemoved"] is True
+    if flags:
+        assert errors == ""
+    assert_nothing_left(sdk, tmp_path)
+
+
+@pytest.mark.parametrize("names", [("SIGTERM",), ("SIGTERM", "SIGINT")])
+def test_a_signal_during_the_teardown_waits_for_it(sdk, obsidian, tmp_path, names):
+    argv = ["emulator", *sdk.flags, "--", "true"]
+    code = stop_inside_poll(sdk, "end_session", names, *argv)
+    assert code == 128 + signal.Signals[names[0]]
+    assert_nothing_left(sdk, tmp_path)
+
+
+@pytest.mark.parametrize("name", ["SIGTERM", "SIGINT"])
+def test_a_signal_before_the_boot_stops_what_is_running(sdk, tmp_path, name):
+    pid_file = tmp_path / "apksigner"
+    write_tool(
+        sdk.state / "apksigner",
+        sdk.state,
+        f"""
+import signal, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))
+os.kill(os.getppid(), signal.{name})
+time.sleep(60)
+""",
+    )
+    argv = ["emulator", *sdk.flags, "--", "true"]
+    # Interrupted from outside, so nothing to place: no function has this name.
+    code = stop_inside_poll(sdk, "(nowhere)", (), *argv)
+    assert code == 128 + signal.Signals[name]
+    assert not still_running(int(pid_file.read_text())), "apksigner was orphaned"
+    assert not (sdk.state / "emulator.json").exists()
+
+
+def test_a_signal_before_the_boot_stops_what_a_wrapper_script_started(sdk, tmp_path):
+    # sdkmanager is a script that runs the real installer.
+    pid_file = tmp_path / "installer"
+    installer = tmp_path / "wrapper"
+    installer.write_text(
+        f"#!/bin/sh\nsleep 300 &\necho $! > {pid_file}\nkill -TERM $PPID\nwait\n"
+    )
+    installer.chmod(0o755)
+    shutil.copy(installer, sdk.state / "apksigner")
+    argv = ["emulator", *sdk.flags, "--", "true"]
+    code = stop_inside_poll(sdk, "(nowhere)", (), *argv)
+    assert code == 128 + signal.SIGTERM
+    assert not still_running(int(pid_file.read_text())), "the installer ran on"
+
+
+def test_a_signal_python_loses_in_a_finalizer_still_stops_omd(monkeypatch):
+    # pytest's own hook takes long enough for omd to try again inside it.
+    monkeypatch.setattr(sys, "unraisablehook", lambda _lost: None)
+    carried_on = False
+
+    class Finalized:
+        def __del__(self):
+            signal.raise_signal(signal.SIGTERM)
+
+    with (
+        pytest.raises(SystemExit) as excinfo,
+        android_emulator.stop_signals() as signals,
+        signals.armed(),
+    ):
+        finalized = Finalized()
+        del finalized
+        time.sleep(1)
+        carried_on = True
+    assert not carried_on, "omd carried on: Python threw its SystemExit away"
+    assert excinfo.value.code == 128 + signal.SIGTERM
 
 
 def still_running(pid):
