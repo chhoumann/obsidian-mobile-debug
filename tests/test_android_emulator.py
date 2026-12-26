@@ -134,6 +134,17 @@ def test_a_stop_signal_while_booting_erases_the_emulator(sdk, tmp_path):
     assert_nothing_left(sdk, tmp_path)
 
 
+def test_an_emulator_that_ignores_sigterm_does_not_hold_up_the_stop(sdk, tmp_path):
+    # As the real one does during the first seconds of its boot.
+    (sdk.state / "emulator-ignores-sigterm").touch()
+    (sdk.state / "signal-during-boot").touch()
+    started = time.monotonic()
+    with pytest.raises(SystemExit):
+        run_in_emulator(sdk, "true")
+    assert time.monotonic() - started < 10, "a job runner would have killed omd by now"
+    assert_nothing_left(sdk, tmp_path)
+
+
 def test_an_emulator_that_dies_while_booting_shows_its_log(sdk, tmp_path, capsys):
     (sdk.state / "emulator-dies").touch()
     assert run_in_emulator(sdk, "true") == 1

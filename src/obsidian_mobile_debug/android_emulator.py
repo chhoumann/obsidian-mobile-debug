@@ -63,9 +63,12 @@ CONSOLE_PORTS = range(5586, 5683, 2)
 # times more runnable processes than cores.
 BOOT_TIMEOUT = 600.0
 BOOT_POLL_SECONDS = 2.0
-# The emulator exits within seconds of SIGTERM; its disk is about to be deleted,
-# so killing it after that loses nothing.
+# For a process or a port that should answer at once.
 STOP_TIMEOUT = 30.0
+# The emulator exits about 2s after SIGTERM, but ignores it early in its boot. Its disk
+# is about to be deleted, so killing it loses nothing, and waiting longer could: a job
+# runner that gives omd 10s to stop would kill it first and orphan the emulator.
+EMULATOR_STOP_TIMEOUT = 5.0
 # What `docker stop` gives a process to finish after SIGTERM.
 COMMAND_TIMEOUT = 10.0
 
@@ -331,9 +334,12 @@ class Throwaway:
         """Stop everything, delete the workspace, and report what is left."""
         self._end_command()
         # Only processes omd started, never whatever holds a port by now.
-        for process in (self.emulator, self.server):
+        for process, timeout in (
+            (self.emulator, EMULATOR_STOP_TIMEOUT),
+            (self.server, STOP_TIMEOUT),
+        ):
             if process:
-                end_session(process, STOP_TIMEOUT)
+                end_session(process, timeout)
         # A process releases its port, and the emulator's crash reporter its
         # files, moments after it is told to stop.
         deadline = time.monotonic() + STOP_TIMEOUT
