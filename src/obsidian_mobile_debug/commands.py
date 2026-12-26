@@ -37,11 +37,14 @@ async def cmd_eval(device: Device, args: argparse.Namespace) -> int:
         expr = sys.stdin.read()
 
     async with device.connect(), device.page() as page:
-        result = await page.eval(
-            expr,
-            eval_timeout=args.timeout,
-            await_promise=not getattr(args, "no_await", False),
-        )
+        try:
+            result = await page.eval(
+                expr,
+                eval_timeout=args.timeout,
+                await_promise=not getattr(args, "no_await", False),
+            )
+        except RuntimeError as exc:  # the page's own error
+            raise OmdError(str(exc)) from exc
     print_json(result)
     return 2 if isinstance(result, dict) and result.get("ok") is False else 0
 
