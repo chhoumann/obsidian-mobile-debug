@@ -645,8 +645,9 @@ def test_a_signal_before_the_boot_stops_what_a_wrapper_script_started(sdk, tmp_p
     assert not still_running(int(pid_file.read_text())), "the installer ran on"
 
 
-@pytest.mark.filterwarnings("ignore::pytest.PytestUnraisableExceptionWarning")
-def test_a_signal_python_loses_in_a_finalizer_still_stops_omd(sdk):
+def test_a_signal_python_loses_in_a_finalizer_still_stops_omd(monkeypatch):
+    # pytest's own hook takes long enough for omd to try again inside it.
+    monkeypatch.setattr(sys, "unraisablehook", lambda _lost: None)
     carried_on = False
 
     class Finalized:
