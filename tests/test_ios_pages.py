@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from fake_phone import SCRATCH, FakeIOS, FakePhone
 
-from obsidian_mobile_debug import device, ios
+from obsidian_mobile_debug import device, ios, timeouts
 from obsidian_mobile_debug.cli import main
 
 APP_URL = "capacitor://localhost"
@@ -237,6 +237,22 @@ def test_a_closed_obsidian_is_reported_rather_than_waited_for(command, inspect, 
         "omd kept waiting for an Obsidian that is not open"
     )
     assert "open the app" in message
+
+
+@pytest.mark.parametrize("command", [["diagnose"], ["eval", "1"], ["pages"]])
+def test_a_suspended_obsidian_is_waited_for_out_loud(
+    command, inspect, capsys, monkeypatch
+):
+    async def pages(self, bundle):
+        await asyncio.Event().wait()
+
+    inspect()
+    monkeypatch.setattr(Inspector, "pages", pages)
+    monkeypatch.setattr(timeouts, "NOTICE_SECONDS", 0.05, raising=False)
+    assert main(["ios", *command, "--timeout", "0.5"]) == 1
+    notice = capsys.readouterr().err.splitlines()[0]
+    assert notice.startswith("Still waiting for "), "omd waited without a word"
+    assert "Unlock the" in notice and "open" in notice
 
 
 def test_an_obsidian_that_is_reloading_is_waited_for(inspect, capsys, monkeypatch):

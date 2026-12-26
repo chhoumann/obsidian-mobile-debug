@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .android import THROWAWAY_ENV, AndroidDevice
+from .android import THROWAWAY_ENV, AndroidDevice, is_listening
 from .android_sdk import API, Sdk, ready_sdk
 from .android_setup import (
     SetupConfig,
@@ -155,11 +155,6 @@ def _is_free(port: int) -> bool:
         except OSError:
             return False
     return True
-
-
-def _is_listening(port: int) -> bool:
-    with socket.socket() as sock:
-        return sock.connect_ex(("127.0.0.1", port)) == 0
 
 
 @contextlib.contextmanager
@@ -394,7 +389,7 @@ class Throwaway:
         # files, moments after it is told to stop.
         deadline = time.monotonic() + STOP_TIMEOUT
         while True:
-            busy = [port for port in self.ports if _is_listening(port)]
+            busy = [port for port in self.ports if is_listening(port)]
             shutil.rmtree(self.workspace, ignore_errors=True)
             removed = not self.workspace.exists()
             if (removed and not busy) or time.monotonic() > deadline:

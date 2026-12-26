@@ -21,4 +21,4 @@ class DeviceError(OmdError):
 
 
 class NoPageError(DeviceError):
-    """The app shows no page at all: it is closed, or between two pages of a reload."""
+    """The app shows no page at all: it is closed, or reloading."""

@@ -337,6 +337,7 @@ def discover(monkeypatch):
     )
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setattr(ios, "APP_LISTING_SECONDS", 0.05)
+    monkeypatch.setattr(ios, "NO_PAGE_SECONDS", 0.3, raising=False)
 
     def run(*events, then_after=0.0, then=()):
         async def scenario():
@@ -392,6 +393,40 @@ def test_obsidian_is_found_when_it_connects_after_the_other_apps_listed(discover
         (APP_LIST, {"b": OTHER}, {"b": {}}),
         ("_rpc_applicationConnected:", {"a": OBSIDIAN}, {}),
         ("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}}),
+    )
+    assert pages == [(OBSIDIAN, "Vault")]
+
+
+@pytest.mark.parametrize(
+    ("first", "then"),
+    [
+        (
+            [(APP_LIST, {"b": OTHER}, {"b": {}})],
+            [
+                ("_rpc_applicationConnected:", {"a": OBSIDIAN}, {}),
+                ("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}}),
+            ],
+        ),
+        (
+            [(APP_LIST, {"a": OBSIDIAN}, {"a": {}})],
+            [("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}})],
+        ),
+    ],
+    ids=["not announced yet", "no page yet"],
+)
+def test_page_discovery_gives_a_starting_obsidian_time(discover, first, then):
+    pages = discover(*first, then_after=0.15, then=then)
+    assert pages == [(OBSIDIAN, "Vault")]
+
+
+def test_an_obsidian_that_wakes_up_gets_the_same_time_to_show_its_page(discover):
+    pages = discover(
+        (APP_LIST, {"a": OBSIDIAN}, {}),
+        then_after=0.4,
+        then=[
+            ("_rpc_applicationSentListing:", {}, {"a": {}}),
+            ("_rpc_applicationSentListing:", {}, {"a": {1: "Vault"}}),
+        ],
     )
     assert pages == [(OBSIDIAN, "Vault")]
 
