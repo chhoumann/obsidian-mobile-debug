@@ -383,7 +383,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--state-dir",
         default=os.environ.get("OMD_ANDROID_STATE_DIR"),
-        help="downloads, SDK, logs, and runtime state directory",
+        help="downloads, SDK, logs, and runtime state directory; set "
+        "$OMD_ANDROID_STATE_DIR instead to let the other commands find its adb",
     )
     p.add_argument(
         "--apk",
