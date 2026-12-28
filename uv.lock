@@ -1680,7 +1680,7 @@ wheels = [
 
 [[package]]
 name = "pymobiledevice3"
-version = "11.78.1"
+version = "11.80.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "ansilogs" },
@@ -1729,9 +1729,9 @@ dependencies = [
     { name = "uvicorn" },
     { name = "wsproto" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/d4/bd/91e714a722ebb056dd952ae85fe57961a0fb003350cfc3e134ea9c07d7bc/pymobiledevice3-11.78.1.tar.gz", hash = "sha256:b57302137834ad68fe03d988f17ae0a97a5a366ebd15a41b326b73d8ff5c903e", size = 1990921, upload-time = "2026-12-18T00:44:51.248Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/71/a3df864a9a97fb3c20e30daff22f846aa2709df04b0220eaabec36f5c9f9/pymobiledevice3-11.80.0.tar.gz", hash = "sha256:90a94c22e5040e2114258f95a149e3ce584d0b74146ad1c5c932bb9b342ab72a", size = 2001960, upload-time = "2026-12-20T18:54:34.552Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/23/1d/42fce33c704a77c0d006aacad2ac9aae63e42a1c29ff68c1654ac16b11f3/pymobiledevice3-11.78.1-py3-none-any.whl", hash = "sha256:a5a0366293c3d1134556e843c256bd64548e4db948aa543773d850c39273fb7a", size = 1557107, upload-time = "2026-12-18T00:44:48.891Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/8b/3db64c1b7cc314b9bd490237f24648456e9ca912f0da2d5ca815206ce2b2/pymobiledevice3-11.80.0-py3-none-any.whl", hash = "sha256:f830b22776543a320952d06238723962bca4751798238388da3d06e9cfcab272", size = 1563414, upload-time = "2026-12-20T18:54:32.617Z" },
 ]
 
 [[package]]
